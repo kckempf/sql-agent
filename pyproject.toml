@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sql-agent"
+version = "0.1.0"
+description = "Text-to-SQL agent built on langchain + langgraph + Gapminder, routed through yallmap."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Kevin Kempf" }]
+dependencies = [
+  "langchain>=0.3",
+  "langchain-anthropic>=0.3",
+  "langchain-community>=0.3",
+  "langgraph>=0.2",
+  "sqlalchemy>=2.0",
+  "pandas>=2.0",
+  "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.24",
+  "requests>=2.32",
+]
+
+[project.scripts]
+sql-agent = "sql_agent.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sql_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+markers = [
+  "smoke: end-to-end test requiring yallmap reachable at localhost:3001",
+]
+filterwarnings = [
+  # langchain-community is in "sunset" mode but still the canonical home for
+  # SQLDatabase. Suppress so test output stays clean.
+  "ignore:`langchain-community` is being sunset:DeprecationWarning",
+]

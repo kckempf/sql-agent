@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+data/*.db
+dist/
+build/
+*.egg-info/
+.coverage
+.mypy_cache/
+.ruff_cache/

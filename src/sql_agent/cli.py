@@ -1,0 +1,58 @@
+"""Interactive REPL — read a question, stream node outputs, print answer."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+from langchain_community.utilities import SQLDatabase
+
+from .data import build_database
+from .graph import build_graph
+from .llm import build_llm
+
+
+def _ensure_db() -> SQLDatabase:
+    db_path = Path(os.getenv("SQL_AGENT_DB", "./data/gapminder.db"))
+    if not db_path.exists():
+        print(f"[setup] Building {db_path} from gapminder package…", file=sys.stderr)
+        build_database(db_path)
+    return SQLDatabase.from_uri(f"sqlite:///{db_path}")
+
+
+def main() -> int:
+    load_dotenv()
+    db = _ensure_db()
+    llm = build_llm()
+    graph = build_graph(llm=llm, db=db)
+
+    print("sql-agent REPL — ask a question about the Gapminder dataset. Ctrl-D to exit.\n")
+    try:
+        while True:
+            try:
+                question = input("> ").strip()
+            except EOFError:
+                print()
+                return 0
+            if not question:
+                continue
+
+            seen = 0
+            final: dict | None = None
+            for chunk in graph.stream({"question": question}, stream_mode="values"):
+                final = chunk
+                pad = chunk.get("scratchpad", [])
+                while seen < len(pad):
+                    print(pad[seen])
+                    seen += 1
+
+            if final and final.get("answer"):
+                print(f"\n{final['answer']}\n")
+    except KeyboardInterrupt:
+        print()
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
