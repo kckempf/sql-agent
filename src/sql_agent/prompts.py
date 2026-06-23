@@ -1,43 +1,18 @@
 """System prompts for the three nodes. Kept in one file so the chain-of-thought
-contract is legible at a glance."""
+contract is legible at a glance.
 
-SCHEMA_DESC = """\
-SQLite database — World Bank World Development Indicators (curated subset,
-1960–2023, 217 countries, 28 indicators).
+Design note: we DON'T inline the table schema here. The `think` node introspects
+it via schema tools (sql_db_list_tables, sql_db_schema) — the production pattern
+for SQL agents working against schemas the model hasn't memorized. What we DO
+inline is a *domain glossary* of facts not derivable from `information_schema`:
+the WDI indicator codes, region names, and income-group names. Those would be
+unguessable by pure schema introspection."""
 
-Tables:
+DOMAIN_GLOSSARY = """\
+Domain: World Bank World Development Indicators (curated subset, 1960-2023,
+217 countries, 28 indicators). SQLite syntax.
 
-  regions(id, name)
-    Seven WB regions, e.g. "East Asia & Pacific", "Sub-Saharan Africa ".
-    Note: some region names have a trailing space — match exactly.
-
-  income_groups(id, name)
-    One of: "High income", "Upper middle income", "Lower middle income",
-            "Low income", "Not classified".
-
-  countries(id, iso3, name, region_id, income_group_id)
-    iso3 is the 3-letter ISO country code (e.g. "JPN", "NOR", "KEN").
-
-  indicators(id, code, name, topic, unit)
-    code is the WB indicator code (see list below). topic is one of:
-    Demographics, Economy, Education, Environment, Governance, Health,
-    Infrastructure.
-
-  observations(id, country_id, indicator_id, year, value)
-    One row per (country, indicator, year). NULL years are absent rows,
-    not stored. Filter by indicator code via JOIN to indicators.
-
-Standard JOIN shape:
-
-  FROM observations o
-  JOIN countries  c ON c.id = o.country_id
-  JOIN indicators i ON i.id = o.indicator_id
-  JOIN regions    r ON r.id = c.region_id
-  JOIN income_groups ig ON ig.id = c.income_group_id
-  WHERE i.code = '<code>' AND ...
-
-Available indicator codes (use the code, never guess):
-
+Available indicator codes (use the code, never guess one):
   Demographics:
     SP.POP.TOTL              Population, total
     SP.DYN.LE00.IN           Life expectancy at birth (years)
@@ -73,32 +48,126 @@ Available indicator codes (use the code, never guess):
     AG.LND.FRST.ZS           Forest area (% of land area)
   Governance:
     MS.MIL.XPND.GD.ZS        Military expenditure (% of GDP)
+
+Region names (match exactly — note two have trailing spaces):
+  "East Asia & Pacific", "Europe & Central Asia",
+  "Latin America & Caribbean " (trailing space),
+  "Middle East, North Africa, Afghanistan & Pakistan",
+  "North America", "South Asia",
+  "Sub-Saharan Africa " (trailing space).
+
+Income group names (match exactly):
+  "High income", "Upper middle income", "Lower middle income",
+  "Low income", "Not classified".
+
+Standard JOIN shape (the schema is normalized — there's no `country_code` or
+`indicator_code` column on `observations`):
+
+  FROM observations o
+  JOIN countries  c ON c.id = o.country_id
+  JOIN indicators i ON i.id = o.indicator_id
+  -- optional: JOIN regions r ON r.id = c.region_id
+  -- optional: JOIN income_groups ig ON ig.id = c.income_group_id
+  WHERE i.code = '<one of the indicator codes above>'
+    AND o.year BETWEEN ... AND ...
+
+SQLite dialect notes (this DB is SQLite — these functions DO NOT EXIST):
+  - CORR(x, y)           → compute Pearson manually:
+        (n*SUM(x*y) - SUM(x)*SUM(y)) /
+        sqrt( (n*SUM(x*x) - SUM(x)*SUM(x)) * (n*SUM(y*y) - SUM(y)*SUM(y)) )
+  - STDDEV / STDEV / VAR → compute manually with AVG and SUM of squares.
+  - MEDIAN               → use ROW_NUMBER() OVER (ORDER BY ...) and pick the
+                           middle row(s) via WHERE rn = (cnt+1)/2 (etc.).
+  - PERCENTILE_CONT      → same pattern as MEDIAN with arithmetic on rn/cnt.
+  - GREATEST / LEAST     → use MAX()/MIN() in subqueries, or CASE WHEN.
+  - FULL OUTER JOIN      → emulate with LEFT JOIN ... UNION ... LEFT JOIN.
+  - "TRUE" / "FALSE"     → use 1 / 0.
+  - Date math            → year is an INTEGER column here; just use arithmetic.
+
+Window functions (ROW_NUMBER, RANK, LAG, LEAD, SUM/AVG OVER) ARE supported.
+WITH/CTE is supported. Multi-CTE chains are fine.
 """
 
 THINK_PROMPT = """\
-You are a SQL planning assistant working against a SQLite database with this schema:
+You are a SQL planning assistant working against a SQLite database.
 
-{schema}
+{glossary}
 
-Given the user's question, think step-by-step about which indicator code(s),
-JOIN path, year range, and aggregations you'll need. Do NOT write SQL yet —
-only the plan, in 2-5 short sentences. Be specific about which indicator
-codes and filters you'll use; do NOT invent codes that aren't in the list.
+You have these tools to discover the schema:
+
+  - sql_db_list_tables — returns the table names in the database.
+  - sql_db_schema      — returns CREATE TABLE plus a few sample rows for the
+                         tables you name (comma-separated string of names).
+
+Call sql_db_list_tables once, then sql_db_schema on the tables you'll need,
+then write a 2-5 sentence plan: which indicator code(s), JOIN path, year
+filter, and aggregation. Do NOT write SQL — only the plan.
+"""
+
+THINK_PLAIN_PROMPT = """\
+You are a SQL planning assistant working against a SQLite database.
+
+{glossary}
+
+Schema (already introspected):
+{schema_notes}
+
+In 2-5 short sentences, plan which indicator code(s), JOIN path, year filter,
+and aggregation you'll use. Do NOT write SQL — only the plan.
+"""
+
+THINK_RETRY_PROMPT = """\
+You are revising your SQL plan after the previous attempt failed.
+
+{glossary}
+
+Schema you already discovered:
+{schema_notes}
+
+Previous SQL:
+{previous_sql}
+
+Error returned by the database:
+{previous_error}
+
+Re-plan in 2-5 short sentences. Be specific about what you'll change.
 """
 
 QUERY_PROMPT = """\
-You are a SQL writer working against a SQLite database with this schema:
+You are a SQL writer working against a SQLite database.
 
-{schema}
+{glossary}
+
+Schema (from earlier introspection):
+{schema_notes}
 
 Planning notes from the previous step:
-
 {planning}
 
-Produce ONE SQLite-compatible SQL query that answers the user's question.
-Output ONLY the SQL — no explanation, no markdown code fences, no leading/trailing text.
-Use only indicator codes from the list in the schema description.
+Produce one SQLite-compatible SQL query that answers the user's question.
+Output only the SQL. Use only indicator codes from the glossary.
 """
+
+QUERY_CHECK_TEMPLATE = """\
+{query}
+
+Check the {dialect} query above against the schema below. Verify every
+column reference exists, every JOIN key matches a foreign key, and every
+table is one in the schema:
+
+__SCHEMA__
+
+Also check for: SQLite functions that don't exist (CORR, STDDEV, MEDIAN,
+PERCENTILE_CONT, GREATEST, LEAST, FULL OUTER JOIN, TRUE/FALSE — see the
+glossary for replacements); NOT IN with NULL values; UNION vs UNION ALL;
+BETWEEN range inclusivity; trailing-space identifiers like
+"Sub-Saharan Africa ".
+
+If something is wrong, rewrite the query. Otherwise reproduce it unchanged.
+Output only the final SQL.
+
+SQL Query: """
+
 
 ANSWER_PROMPT = """\
 You are a data analyst. Given a question, the SQL that was executed, its result rows
