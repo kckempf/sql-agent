@@ -32,13 +32,15 @@ def _yallmap_up() -> bool:
 @pytest.mark.skipif(not os.getenv("ANTHROPIC_API_KEY"), reason="ANTHROPIC_API_KEY not set")
 def test_real_question_through_yallmap(tmp_path: Path) -> None:
     os.environ.setdefault("ANTHROPIC_BASE_URL", "http://localhost:3001")
-    db_path = tmp_path / "gapminder.db"
+    db_path = tmp_path / "wdi.db"
     build_database(db_path)
     db = SQLDatabase.from_uri(f"sqlite:///{db_path}")
 
-    graph = build_graph(llm=build_llm(), db=db)
-    final = graph.invoke({"question": "Which country had the highest life expectancy in 2007?"})
+    llm, session_id = build_llm(session_id="sql-agent-smoke-test")
+    graph = build_graph(llm=llm, db=db)
+    final = graph.invoke({"question": "Which country had the highest life expectancy in 2020?"})
 
     assert final["answer"]
     assert isinstance(final["answer"], str)
     assert len(final["answer"]) > 10
+    assert session_id == "sql-agent-smoke-test"

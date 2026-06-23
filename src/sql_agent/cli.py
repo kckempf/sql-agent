@@ -14,9 +14,9 @@ from .llm import build_llm
 
 
 def _ensure_db() -> SQLDatabase:
-    db_path = Path(os.getenv("SQL_AGENT_DB", "./data/gapminder.db"))
+    db_path = Path(os.getenv("SQL_AGENT_DB", "./data/wdi.db"))
     if not db_path.exists():
-        print(f"[setup] Building {db_path} from gapminder package…", file=sys.stderr)
+        print(f"[setup] Building {db_path} from data/wdi_raw.csv.gz…", file=sys.stderr)
         build_database(db_path)
     return SQLDatabase.from_uri(f"sqlite:///{db_path}")
 
@@ -24,10 +24,11 @@ def _ensure_db() -> SQLDatabase:
 def main() -> int:
     load_dotenv()
     db = _ensure_db()
-    llm = build_llm()
+    llm, session_id = build_llm()
     graph = build_graph(llm=llm, db=db)
 
-    print("sql-agent REPL — ask a question about the Gapminder dataset. Ctrl-D to exit.\n")
+    print(f"sql-agent REPL — ask a question about the WDI dataset. Ctrl-D to exit.")
+    print(f"[trace] session.id = {session_id}  (find this in Langfuse)\n")
     try:
         while True:
             try:
