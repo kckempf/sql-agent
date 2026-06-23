@@ -19,26 +19,43 @@ Indicators](https://datatopics.worldbank.org/world-development-indicators/) —
 
 ```
         ┌─────────┐
-START ──► think   │   LLM reads question + schema, writes plan to scratchpad
+START ──► think   │   LLM introspects the schema (sql_db_list_tables,
+        │         │   sql_db_schema), then plans which indicators, joins,
+        │         │   and filters to use. Plan goes to scratchpad.
         └────┬────┘
              ▼
         ┌─────────┐
-        │ query   │   LLM crafts SQL; SQLDatabase.run() executes it
+        │ query   │   LLM crafts SQL using the discovered schema + plan;
+        │         │   SQLDatabase.run() executes it.
         └────┬────┘
              │
    ┌─────────┴─────────┐
    ▼ (error, retries<2) ▼ (ok)
  (back to think)    ┌─────────┐
-                    │ answer  │   LLM turns rows into natural-language reply
-                    └────┬────┘
+   re-plan with     │ answer  │   LLM turns rows into natural-language reply.
+   error context    └────┬────┘
                          ▼
                         END
 ```
 
 Chain-of-thought is *structural*, not just a prompt: the `think` node always
 runs before SQL, accumulating reasoning into a scratchpad that the `query`
-node sees. On SQL errors the graph routes back to `think`, where the model
-gets the failure context and re-plans — bounded at 2 retries.
+node sees. The first `think` call runs a small tool-calling sub-loop —
+`sql_db_list_tables` then `sql_db_schema` — so the model discovers the
+schema rather than having it hand-fed. The discovered schema is cached in
+graph state, so retries don't re-introspect.
+
+On SQL errors the graph routes back to `think`, where the model gets the
+failure context and re-plans against the cached schema — bounded at 2
+retries.
+
+What the prompt does *not* contain is the table layout. It contains a
+*domain glossary* (the 28 WDI indicator codes, region names, income-group
+names) — facts that aren't derivable from `information_schema` and would
+be unguessable by pure introspection. This is the production pattern: small,
+stable domain facts inline; schema discovered via tools. See
+`src/sql_agent/prompts.py:DOMAIN_GLOSSARY` and
+`src/sql_agent/graph.py:_discover_schema`.
 
 Every node's LLM call is `ChatAnthropic`, which reads `ANTHROPIC_BASE_URL`
 from the environment. Point it at yallmap and the whole graph is traced; point
@@ -74,7 +91,7 @@ Infrastructure, Environment, Governance. Coverage per indicator is uneven
 (e.g. population has ~17k rows, the Gini index only ~2.4k), which is part
 of why the agent gets routed through a `think` planning step before SQL:
 sparse indicators need year-aware filters. The full list of codes (used
-verbatim by the agent) lives in `src/sql_agent/prompts.py:SCHEMA_DESC`.
+verbatim by the agent) lives in `src/sql_agent/prompts.py:DOMAIN_GLOSSARY`.
 
 To refresh the bundled CSV from the World Bank API:
 
@@ -139,13 +156,27 @@ With `ANTHROPIC_BASE_URL=http://localhost:3001`, every node call becomes a
 an OTel span per request with `gen_ai.request.model`, `gen_ai.usage.input_tokens`,
 `gen_ai.usage.output_tokens`, `gen_ai.usage.cost_usd`, and latency.
 
-The payoff: a single Langfuse trace per question with three sibling spans
-(`think`, `query`, `answer`), showing exactly where tokens and time are going.
-That visibility is most of what makes an agent debuggable in production.
+The payoff: a single Langfuse trace per question with one span per LLM call —
+typically schema-discovery turn(s) inside `think`, the planning turn, the
+`query` SQL generation, an `sql_db_query_checker` lint pass, and the `answer`
+turn. Each carries `gen_ai.request.model`, token counts, cost, and latency,
+so you can see exactly where time and money go.
 
-Set `X_SESSION_ID` in `.env` (and have the agent forward it as `x-session-id`)
-to thread per-conversation traces in Langfuse — useful once you've added
-multi-turn memory.
+**Finding your run in Langfuse.** Every `python -m sql_agent` REPL generates a
+fresh session id like `sql-agent-8868d2f8` and prints it at startup. The
+agent sets `x-session-id: <id>` on every request to yallmap, which forwards
+it as the OTel `session.id` span attribute — so Langfuse can filter to one
+specific run and see only its spans. Override the auto-generated id by
+setting `X_SESSION_ID` in `.env` (e.g. `X_SESSION_ID=sql-agent-demo-day`)
+when you want a stable, recognizable label for a specific demo.
+
+**Seeing prompts and completions in the trace.** The agent also sends
+`x-capture-content: true` by default, which tells yallmap to record
+`gen_ai.prompt` / `gen_ai.completion` on each span — so Langfuse's
+input/output panels show the actual messages the model saw and produced
+(useful for debugging *why* the agent chose a particular plan or SQL). Set
+`CAPTURE_LLM_CONTENT=false` in `.env` for sensitive runs to opt out without
+touching the gateway config.
 
 ### Swap in a local model
 
@@ -168,19 +199,22 @@ ollama pull qwen2.5-coder:14b
 `ChatAnthropic` keeps speaking Anthropic; yallmap routes the request to
 `localhost:11434`, translates the SSE stream back to Anthropic shape, and
 emits a span with `gen_ai.system=ollama`. The Langfuse trace structure
-(three sibling spans for `think`/`query`/`answer`) stays identical, which
+(same think → query → check → answer span layout) stays identical, which
 makes it a fair side-by-side: same agent, same observability, different
 engine.
 
-Suggested local picks on an Apple Silicon box (in rough order for this
-workload):
+**Recommended local models** (and which to avoid) live in
+[`docs/MODELS.md`](docs/MODELS.md), along with the capability bar each
+must hit. Short version: the default is `qwen3-coder:30b`. To run the
+empirical benchmark against multiple candidates:
 
-- `qwen2.5-coder:14b` — strongest SQL of the small models; the default.
-- `qwen3:8b` — has thinking mode built in, so the `think` node reads more
-  like real reasoning.
-- `deepseek-r1:14b` (distilled) — reasoning-tuned; verbose CoT, weaker
-  raw SQL than Qwen Coder.
-- `granite3.1-dense:8b` — IBM, Apache 2.0, purpose-built for code.
+```bash
+python scripts/benchmark_models.py                       # default set
+python scripts/benchmark_models.py --models ollama/qwen3-coder:30b,ollama/devstral:latest
+```
+
+Per-question latency + success + retry counts print live; full transcripts
+land in `benchmark-results.json` for hand-grading.
 
 ## Layout
 
