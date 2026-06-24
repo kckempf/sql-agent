@@ -216,6 +216,34 @@ python scripts/benchmark_models.py --models ollama/qwen3-coder:30b,ollama/devstr
 Per-question latency + success + retry counts print live; full transcripts
 land in `benchmark-results.json` for hand-grading.
 
+### Stability and correctness (multi-trial grading)
+
+By default the harness runs each (model, question) cell **3 trials** and
+grades two ways:
+
+- **Stability** — how often the trials land on the same normalized rows
+  as each other. Tells you whether `temperature=0` is actually giving you
+  reproducible behavior on this prompt. A confident, deterministic agent
+  scores 100%; a flaky one drifts.
+- **Correctness** — how often the trials match the hand-graded reference
+  set at `tests/data/reference_answers.json`. Stable-but-incorrect means
+  the agent is consistently wrong; stable-and-correct is the win state.
+
+The reference set holds the canonical SQL and expected rows for each of
+the 5 benchmark questions, captured against `data/wdi.db` at the schema
+documented above. If you change the schema or the question wording, the
+reference rows need re-capturing — drop them in by running the canonical
+SQL via `sqlite3 data/wdi.db` and pasting the result.
+
+```bash
+python scripts/benchmark_models.py --trials 5            # 5 trials per cell
+python scripts/benchmark_models.py --no-reference        # stability only
+```
+
+The summary table adds `stable` and `correct` columns alongside `success`,
+and the per-question grid shows `stability/correctness` per cell (e.g.
+`100/100` = perfectly stable and correct; `100/  0` = consistently wrong).
+
 ## Layout
 
 ```
