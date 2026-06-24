@@ -24,8 +24,17 @@ def make_session_id() -> str:
 def build_llm(
     model: str | None = None,
     session_id: str | None = None,
+    temperature: float = 0.0,
 ) -> tuple[ChatAnthropic, str]:
     """Build a ChatAnthropic and return it alongside the session id used.
+
+    Defaults to temperature=0 (greedy decoding) because the dominant workload
+    is structured output — tool-call argument JSON, SQL, the checker's
+    rewrite-or-echo decision. Sampling diversity at those points is pure
+    noise that produces hallucinated columns, malformed tool arguments, or
+    flaky test runs. The answer node opts back into modest temperature via
+    `graph.ANSWER_TEMPERATURE` (bound per-call), so NL replies don't read
+    like a court transcript.
 
     Sends two gateway-only headers on every request (yallmap strips them before
     forwarding upstream):
@@ -49,5 +58,6 @@ def build_llm(
         model=model or os.getenv("MODEL", DEFAULT_MODEL),
         default_headers=headers,
         streaming=True,
+        temperature=temperature,
     )
     return llm, session_id

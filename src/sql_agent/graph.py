@@ -23,6 +23,7 @@ from langchain_community.tools.sql_database.tool import (
 from langchain_community.utilities import SQLDatabase
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 
@@ -39,6 +40,14 @@ from .prompts import (
 
 MAX_RETRIES = 2
 MAX_DISCOVERY_TOOL_CALLS = 6  # safety bound on the schema-discovery sub-loop
+
+# Per-node temperature. The base llm (build_llm) is temperature=0 because the
+# dominant workload is structured output — tool-call JSON, SQL, the checker's
+# rewrite-or-echo decision — where sampling diversity is pure noise. The
+# answer node bumps up modestly via .bind(): the rows are already in hand by
+# then, so a bit of sampling helps the NL reply read like prose instead of a
+# court transcript without affecting correctness.
+ANSWER_TEMPERATURE = 0.4
 
 
 # Strips `/* N rows from <table> table: ... */` blocks that InfoSQLDatabaseTool
@@ -245,7 +254,7 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
         }
 
 
-def _answer(state: AgentState, llm: BaseChatModel) -> dict[str, Any]:
+def _answer(state: AgentState, llm: Runnable) -> dict[str, Any]:
     context = (
         f"Question: {state['question']}\n"
         f"SQL: {state.get('sql') or '(none)'}\n"
@@ -272,10 +281,16 @@ def build_graph(llm: BaseChatModel, db: SQLDatabase) -> Callable[[dict[str, Any]
     Call sites: `graph.invoke({"question": "..."})` — all other state fields
     default to None / [] / 0 inside the nodes. Pre-seeding `discovered_schema`
     in the input state skips the introspection loop (useful for tests)."""
+    # Bind a per-node temperature only on the answer node — see
+    # ANSWER_TEMPERATURE comment above. `.bind()` returns a RunnableBinding
+    # that forwards the kwarg on every .invoke(); think/query/checker keep
+    # the base llm at temperature=0.
+    answer_llm = llm.bind(temperature=ANSWER_TEMPERATURE)
+
     g: StateGraph = StateGraph(AgentState)
     g.add_node("think", lambda s: _think(s, llm, db))
     g.add_node("query", lambda s: _query(s, llm, db))
-    g.add_node("answer", lambda s: _answer(s, llm))
+    g.add_node("answer", lambda s: _answer(s, answer_llm))
 
     g.add_edge(START, "think")
     g.add_edge("think", "query")
