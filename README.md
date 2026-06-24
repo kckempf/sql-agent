@@ -17,7 +17,7 @@ Indicators](https://datatopics.worldbank.org/world-development-indicators/) —
 
 ## Architecture
 
-```
+```text
         ┌─────────┐
 START ──► think   │   LLM introspects the schema (sql_db_list_tables,
         │         │   sql_db_schema), then plans which indicators, joins,
@@ -186,14 +186,14 @@ formats. From the agent's side, nothing changes — the swap is one line:
 
 ```env
 # .env
-MODEL=ollama/qwen2.5-coder:14b
+MODEL=ollama/qwen3-coder:30b
 ANTHROPIC_BASE_URL=http://localhost:3001
 ```
 
 Then on the Ollama side, once:
 
 ```bash
-ollama pull qwen2.5-coder:14b
+ollama pull qwen3-coder:30b
 ```
 
 `ChatAnthropic` keeps speaking Anthropic; yallmap routes the request to

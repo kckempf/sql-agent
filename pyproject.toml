@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "sql-agent"
 version = "0.1.0"
-description = "Text-to-SQL agent built on langchain + langgraph + Gapminder, routed through yallmap."
+description = "Text-to-SQL agent over the World Bank WDI dataset, built on langchain + langgraph, routed through yallmap."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
