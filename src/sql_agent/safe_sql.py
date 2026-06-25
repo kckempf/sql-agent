@@ -24,6 +24,7 @@ deployment would not be on SQLite, and adding the parser layer under
 fire later is harder than carrying it from day one."""
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,31 @@ from langchain_community.utilities import SQLDatabase
 # 1000 leaves headroom without letting a cartesian join through.
 DEFAULT_MAX_ROWS = 1000
 DEFAULT_TIMEOUT_S = 30.0
+
+# Per-cell character cap. A legitimate analytics datum — a country name,
+# an indicator code, a numeric value — fits comfortably below 500 chars.
+# Anything bigger is either bad data or a smuggled prompt; either way we
+# truncate before it reaches the answer node.
+DEFAULT_MAX_CELL_CHARS = 500
+
+# Control + invisible characters that have no legitimate place in tabular
+# data and are real prompt-injection vectors:
+#   - C0/C1 control (NUL through US, DEL) except TAB / LF / CR which are
+#     legal in textual columns
+#   - Unicode bidi overrides (U+202A-U+202E, U+2066-U+2069) — can flip
+#     text rendering and hide instructions in the visible output
+#   - Zero-width chars (ZWSP, ZWNJ, ZWJ) — invisible payload
+#   - Left-to-right / right-to-left marks (U+200E, U+200F)
+#   - BOM (U+FEFF)
+_CONTROL_CHARS_RE = re.compile(
+    "["
+    "\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f"    # C0 controls except TAB/LF/CR
+    "\\u200b-\\u200f"                          # ZWSP/ZWNJ/ZWJ + LRM/RLM
+    "\\u202a-\\u202e"                          # bidi overrides
+    "\\u2066-\\u2069"                          # bidi isolates
+    "\\ufeff"                                  # BOM
+    "]"
+)
 
 
 class SQLValidationError(Exception):
@@ -77,6 +103,29 @@ _FORBIDDEN_ANYWHERE: tuple[type, ...] = (
     exp.Rollback,
     exp.Copy,  # Postgres COPY ... FROM PROGRAM — RCE vector
 )
+
+
+def sanitize_cell(value: Any, max_chars: int = DEFAULT_MAX_CELL_CHARS) -> Any:
+    """Strip prompt-injection control chars from string cells and cap length.
+
+    Non-string values (ints, floats, None, bytes) pass through unchanged.
+    The cap exists because a legitimate analytics value is short — a country
+    name, an indicator code, a numeric — so anything larger is either bad
+    data or a smuggled prompt. Truncation appends an explicit marker so
+    the answer node sees that something was cut, rather than silently
+    receiving a partial value.
+
+    This is one of two prompt-injection defenses on the data path; the
+    other is the <query_result> delimiter discipline in _answer. Together
+    they make casual injection harder and the threat model legible, but
+    they don't categorically prevent a hostile data source from misleading
+    the model."""
+    if not isinstance(value, str):
+        return value
+    cleaned = _CONTROL_CHARS_RE.sub("", value)
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars] + f"…[cell truncated; was {len(cleaned)} chars]"
+    return cleaned
 
 
 def read_only_uri(db_path: str | Path) -> str:
@@ -174,7 +223,10 @@ def execute_safely(
             timer.cancel()
 
     truncated = len(raw) > max_rows
-    rows = [tuple(r) for r in raw[:max_rows]]
+    # Sanitize every cell at the boundary so every downstream consumer
+    # (answer node prompt, scratchpad, benchmark transcript) sees the
+    # cleaned form.
+    rows = [tuple(sanitize_cell(c) for c in r) for r in raw[:max_rows]]
     return SafeResult(rows=rows, truncated=truncated)
 
 

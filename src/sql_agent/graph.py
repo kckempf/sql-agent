@@ -360,10 +360,18 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
 
 
 def _answer(state: AgentState, llm: Runnable) -> dict[str, Any]:
+    # Row values are untrusted: a database cell can hold attacker-controlled
+    # text in a real deployment. The <query_result> tags + the matching
+    # instruction in ANSWER_PROMPT establish a data/instruction boundary the
+    # model can rely on — paired with the cell-sanitization step in
+    # safe_sql.execute_safely (strips control chars / bidi overrides), this
+    # is the prompt-injection defense layer.
+    rows = state.get("rows")
+    rows_block = str(rows) if rows is not None else "(no rows)"
     context = (
         f"Question: {state['question']}\n"
         f"SQL: {state.get('sql') or '(none)'}\n"
-        f"Result: {state.get('rows') or '(no rows)'}\n"
+        f"Result:\n<query_result>\n{rows_block}\n</query_result>\n"
         f"Error: {state.get('error') or 'none'}\n"
     )
     msgs: list = [

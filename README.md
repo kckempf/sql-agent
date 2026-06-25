@@ -100,6 +100,34 @@ For SQLite + read-only the allowlist is mostly defense-in-depth, but it
 becomes load-bearing the moment the backend changes. Carrying it from
 day one is cheaper than adding it under fire later.
 
+**Prompt injection via row values.** Once an LLM consumes query results,
+every database cell is untrusted text in its context window — an attacker
+who can write to a logged column can attempt to overrule the system prompt.
+Two cheap, complementary defenses ship with `safe_sql`:
+
+1. **Cell sanitization at the executor boundary** (`safe_sql.sanitize_cell`).
+   Every returned string cell has C0 control characters (except TAB / LF /
+   CR), Unicode bidi overrides (U+202A–U+202E, U+2066–U+2069), zero-width
+   characters, and the BOM stripped — each is a real prompt-injection or
+   text-rendering vector. Cells over `DEFAULT_MAX_CELL_CHARS` are truncated
+   with an explicit `[cell truncated; was N chars]` marker so the answer
+   node sees that data was cut.
+2. **Data/instruction delimiter discipline in the answer prompt**
+   (`prompts.ANSWER_PROMPT` + `graph._answer`). Result rows are wrapped in
+   `<query_result>…</query_result>` tags, and the system prompt explicitly
+   tells the model to treat anything inside those tags as untrusted data,
+   not instructions. This doesn't make injection impossible — a hostile
+   payload that looks like normal English text still survives — but it
+   gives the model a structural cue and makes the threat model legible.
+
+Deferred: a third layer would constrain the answer node to a typed
+structured output (e.g. `Answer(text: str, citations: list[int])`) so a
+smuggled instruction can't change the response shape, only its content.
+This isn't shipped today because the answer node makes no tool calls and
+the surface area is small, but it's the next thing to add when the answer
+node grows tools (charts, follow-up queries) — at that point an unbounded
+text output becomes a real lever for injection.
+
 ## Dataset
 
 Five normalized tables, derived from the bundled `data/wdi_raw.csv.gz`
@@ -342,9 +370,12 @@ scripts/
 - No memory across questions — each invocation is fresh, which keeps the
   chain-of-thought legible at the cost of follow-up coherence.
 - Retry budget hard-coded at 2 (`graph.MAX_RETRIES`).
-- No defenses beyond `safe_sql` against prompt injection via tool results
-  (a column value telling the answer node to ignore instructions). The
-  current threat model assumes the data store contents are trusted.
+- Prompt injection via row values is mitigated (cell sanitization +
+  `<query_result>` delimiter discipline) but not categorically prevented —
+  a hostile payload that survives sanitization as plain English text can
+  still attempt to mislead the answer node. The structured-output layer
+  that would close the response-shape lever is deferred until the answer
+  node grows tools.
 
 ## License
 
