@@ -57,6 +57,18 @@ stable domain facts inline; schema discovered via tools. See
 `src/sql_agent/prompts.py:DOMAIN_GLOSSARY` and
 `src/sql_agent/graph.py:_discover_schema`.
 
+**Indicator retrieval (optional, recommended).** At 28 indicators the full
+list fits the prompt — but several indicators are semantically close
+(`SH.DYN.MORT` under-5 mortality vs `SH.STA.MMRT` maternal mortality vs
+`SP.DYN.IMRT.IN` infant mortality), and weaker models pick the wrong one
+when all three are visible. `IndicatorRetriever` (`src/sql_agent/retrieval.py`)
+embeds each indicator's name via Ollama `nomic-embed-text` at startup, then
+returns the top-k matches for the user's question by cosine similarity. The
+glossary's indicator section gets swapped for that subset before any LLM
+call. Embed once, retrieve once per question, reuse across retries — no
+re-embedding inside the graph. This is the canonical "catalog over budget"
+fix and the architecture that scales past prompt-stuffing.
+
 Every node's LLM call is `ChatAnthropic`, which reads `ANTHROPIC_BASE_URL`
 from the environment. Point it at yallmap and the whole graph is traced; point
 it at `api.anthropic.com` and nothing changes about the agent itself.
@@ -113,7 +125,9 @@ pip install -e '.[dev]'
 cp .env.example .env                   # add ANTHROPIC_API_KEY
 python scripts/build_db.py             # reads data/wdi_raw.csv.gz → data/wdi.db
 pytest                                 # tests pass; smoke test skipped if yallmap down
-python -m sql_agent                    # REPL
+python -m sql_agent                    # REPL (full glossary)
+SQL_AGENT_RETRIEVAL=1 python -m sql_agent   # REPL with top-k indicator retrieval
+                                            # (requires Ollama + nomic-embed-text)
 ```
 
 Example session:
@@ -211,6 +225,7 @@ empirical benchmark against multiple candidates:
 ```bash
 python scripts/benchmark_models.py                       # default set
 python scripts/benchmark_models.py --models ollama/qwen3-coder:30b,ollama/devstral:latest
+python scripts/benchmark_models.py --retrieval           # enable IndicatorRetriever
 ```
 
 Per-question latency + success + retry counts print live; full transcripts
@@ -244,19 +259,49 @@ The summary table adds `stable` and `correct` columns alongside `success`,
 and the per-question grid shows `stability/correctness` per cell (e.g.
 `100/100` = perfectly stable and correct; `100/  0` = consistently wrong).
 
+A reference entry can list multiple valid row shapes via `accept_also` — Q2
+("how did X change between year A and year B") admits both a single-delta
+shape and a two-endpoints-plus-delta shape, and the grader counts a trial
+correct against either. The point is to grade semantics, not punish an
+agent for legitimate ambiguity in the question. See
+`tests/data/reference_answers.json` and `sql_agent.eval.matches_reference`.
+
+### A/B: full glossary vs. top-k retrieval
+
+`qwen3-coder:30b` × 5 questions × 3 trials, identical model and temperature
+(raw transcripts at `full-baseline.json` and `full-retrieval.json` if you
+stash-pop the benchmark output):
+
+| condition                     | Q1     | Q2     | Q3     | Q4     | Q5      | overall      |
+|-------------------------------|--------|--------|--------|--------|---------|--------------|
+| baseline (full 28-indicator glossary) | 100/100 | 100/100 | 100/100 | 100/100 | **67/33**  | 93% / 87%    |
+| `--retrieval` (top-8 by cosine sim)   | 100/100 | 100/100 | 100/100 | 100/100 | **100/100** | **100% / 100%** |
+
+Q5 ("under-5 mortality" + "electricity access") is the disambiguation case:
+in baseline, 2 of 3 trials swap `SH.DYN.MORT` for `SH.STA.MMRT` (maternal
+mortality). With retrieval, all 3 trials pick the right code — the
+distractor isn't in the prompt anymore. Q1–Q4 don't regress because the
+right indicator is always inside the top-k. Retrieval also trims prompt
+tokens, so the average per-trial latency is slightly lower (14.6 s vs
+15.6 s), not higher.
+
 ## Layout
 
 ```
 src/sql_agent/
   data.py        WDI long-format → 5-table SQLite loader
   llm.py         ChatAnthropic factory
-  prompts.py     System prompts (think / query / answer) + schema description
+  prompts.py     System prompts (think / query / answer) + glossary builder
+  retrieval.py   IndicatorRetriever — Ollama-embedded catalog + cosine top-k
   graph.py       StateGraph + node functions
+  eval.py        Row-shape comparator (matches_reference / rows_equal)
   cli.py         REPL entry point
-tests/           pytest, with FakeListChatModel for LLM-free graph tests
+tests/           pytest; conftest builds a FakeMessagesListChatModel-based
+                 tool-calling fake for LLM-free graph tests
 scripts/
   fetch_wdi.py   Pull curated indicators from the World Bank API → wdi_raw.csv.gz
   build_db.py    Build wdi.db from the bundled CSV (idempotent)
+  benchmark_models.py  Multi-model A/B; --retrieval toggles the catalog retriever
 ```
 
 ## Limitations

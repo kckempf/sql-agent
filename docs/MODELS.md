@@ -24,21 +24,33 @@ A model must hit *all four* of these to be considered supported:
 
 The benchmark (`scripts/benchmark_models.py`) is the empirical test of these.
 
+Weaker models can still hit the bar if the prompt is cleaner — the
+`--retrieval` flag (and the `SQL_AGENT_RETRIEVAL=1` REPL equivalent) swaps
+the full 28-indicator glossary for the top-k cosine-similar matches from
+`IndicatorRetriever`, which closes the biggest disambiguation gap (see
+the README's A/B section). Treat retrieval as part of the recommended
+config when grading a model.
+
 ## Current default
 
 **`ollama/qwen3-coder:30b`** — Qwen's coder-specialized model, ~18 GB on disk,
 trained for agentic coding workflows. Reliable structured tool calls, clean
 SQL output, follows instructions well.
 
-### Benchmark results (2026-06-23, M5 Max via yallmap + Ollama)
+### Benchmark results (2026-06-25, M5 Max via yallmap + Ollama)
 
 The benchmark output of record — re-run when the recommended set changes.
+Numbers are grading the 5-question set × 3 trials per cell, with the
+stability/correctness grader described in the README.
 
-| Model | Success | Avg latency | Avg retries | Notes |
-| --- | --- | --- | --- | --- |
-| **qwen3-coder:30b** | **4/5** | **15.7 s** | **0.00** | Fastest + cleanest. Q5 failure was an infra hiccup (Ollama transient error, fallback chain landed on placeholder Anthropic key — not a model failure). |
-| qwen3:14b | 4/5 | 114.4 s | 0.40 | Works but 7× slower than the coder variant. Q5 failed with retry budget exhausted: emitted a multi-CTE statement with prose between the CTEs that the extractor couldn't put back together. |
-| gpt-oss:20b | 0/5 | 56.4 s | 2.00 | **Below the bar.** Emits SQL inline with prose explanations ("Then we need `JOIN ...`"), so the extracted SQL is consistently missing its leading `SELECT` clause. Hits retry budget on every question. |
+| Model | Success | Avg latency | Avg retries | Stable | Correct | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| **qwen3-coder:30b** (`--retrieval`) | **15/15** | **14.6 s** | **0.00** | **100%** | **100%** | Recommended config. Top-k indicator retrieval keeps `SH.DYN.MORT` / `SH.STA.MMRT` from competing in the prompt. |
+| qwen3-coder:30b (no retrieval) | 15/15 | 15.6 s | 0.00 | 93% | 87% | Q5 drops to 67/33 because under-5 vs. maternal mortality codes are both in the glossary; 2 of 3 trials pick wrong. Q1–Q4 still 100/100. |
+
+Earlier model entries (qwen3:14b, gpt-oss:20b) were graded under the
+pre-tool-call architecture and are not directly comparable to the current
+agent. They need re-benchmarking before going back in this table.
 
 The benchmark is the empirical gate; re-run it after any prompt or graph
 changes to make sure the recommended set still passes.
@@ -47,8 +59,8 @@ changes to make sure the recommended set still passes.
 
 | Model | Size | Notes |
 | --- | --- | --- |
-| **`qwen3-coder:30b`** | ~18 GB | **Default.** 4/5 on the benchmark, ~15s per question, zero retries on successes. |
-| `qwen3:14b` | ~9 GB | Smaller fallback. Works for 4/5 but ~115s avg — too slow for an interactive REPL. Reach for it only when RAM headroom rules out qwen3-coder. |
+| **`qwen3-coder:30b`** | ~18 GB | **Default.** 100/100 with `--retrieval`, 93/87 without; ~15 s per question; zero retries on successes. |
+| `qwen3:14b` | ~9 GB | Smaller fallback under the pre-tool-call architecture; not re-benchmarked yet. |
 
 ## Untested but worth trying
 
@@ -63,14 +75,19 @@ data isn't in.
 
 ## Models we don't recommend
 
-These were tested and fell below the capability bar:
+These were tested under the pre-tool-call architecture (when SQL was
+extracted from message content rather than committed via a typed
+`sql_db_query` tool call) and fell below the capability bar:
 
-- **`gpt-oss:20b`** — 0/5 in our benchmark. Emits SQL interleaved with
-  prose explanations ("We need to JOIN ..."), so by the time `_extract_sql`
-  pulls SQL out of the response, the SELECT clause has been left behind in
-  the prose. Verbose-CoT-as-output is a fundamental mismatch for this agent.
+- **`gpt-oss:20b`** — 0/5 in the prior benchmark. Emitted SQL interleaved
+  with prose explanations, so SQL extracted from content was systematically
+  malformed. The new architecture requires `tool_calls` for SQL commit, so
+  the same prose-leak failure mode now manifests as the prose-only retry
+  path (`_query` returns "model returned no tool call"); behavior is
+  different but capability is still in question. Not re-benchmarked.
 - **`qwen2.5-coder:14b`** — does not emit structured `tool_calls`; produces
-  fence-block JSON in content. The discovery loop silently no-ops.
+  fence-block JSON in content. Incompatible with the current discovery and
+  query loops, which both depend on real `tool_calls`.
 - **`qwen3:8b`** — emits verbose chain-of-thought reasoning around SQL even
   when told to output only SQL; gets stuck in tool-call loops on repeated
   identical args; produces inconsistent SQL across runs of the same question.
@@ -88,8 +105,11 @@ python scripts/benchmark_models.py --models ollama/qwen3-coder:30b,ollama/devstr
 # Subset of questions (1-5, see the QUESTIONS constant)
 python scripts/benchmark_models.py --questions 1,3,5
 
+# With top-k indicator retrieval (recommended config)
+python scripts/benchmark_models.py --retrieval
+
 # Custom output path
-python scripts/benchmark_models.py --output runs/2026-06-23-evening.json
+python scripts/benchmark_models.py --output runs/2026-06-25-evening.json
 ```
 
 Each run produces:
