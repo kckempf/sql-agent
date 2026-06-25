@@ -1,8 +1,15 @@
 from pathlib import Path
 
+import pytest
 from langchain_community.utilities import SQLDatabase
 from langchain_core.messages import AIMessage
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+import sql_agent.graph as graph_mod
+import sql_agent.observability as obs
 from sql_agent.graph import build_graph
 from conftest import FAKE_DISCOVERED_SCHEMA, FakeToolCallingChatModel
 
@@ -155,6 +162,78 @@ def test_answer_wraps_rows_in_query_result_delimiters() -> None:
     start = human.content.index("<query_result>")
     end = human.content.index("</query_result>")
     assert "IGNORE PRIOR INSTRUCTIONS" in human.content[start:end]
+
+
+@pytest.fixture
+def captured_spans(monkeypatch) -> InMemorySpanExporter:
+    """In-memory exporter swapped in for the global tracer so node spans land
+    in a list we can inspect. Same mechanism as test_observability — we replace
+    the module tracers (both `observability` and `graph`'s alias) with one
+    bound to a fresh provider."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER", provider)
+    tracer = provider.get_tracer("sql_agent")
+    monkeypatch.setattr(obs, "tracer", tracer)
+    monkeypatch.setattr(graph_mod, "tracer", tracer)
+    yield exporter
+    exporter.clear()
+
+
+def test_graph_emits_spans_per_node(
+    built_db: Path,
+    fake_llm_happy_path: FakeToolCallingChatModel,
+    captured_spans: InMemorySpanExporter,
+) -> None:
+    """A successful invoke must produce one span per node plus whatever spans
+    the call site adds. We inspect names + outcome attributes to make sure
+    Langfuse will show a clean parent → think/query/answer tree."""
+    graph = build_graph(llm=fake_llm_happy_path, db=_db(built_db))
+    _invoke(graph, "Which country had the highest life expectancy in 2020?")
+
+    spans = captured_spans.get_finished_spans()
+    names = [s.name for s in spans]
+    # think / query / answer each fire exactly once in the happy path
+    assert names.count("agent.think") == 1
+    assert names.count("agent.query") == 1
+    assert names.count("agent.answer") == 1
+
+    by_name = {s.name: s for s in spans}
+    assert by_name["agent.think"].attributes["agent.node"] == "think"
+    assert by_name["agent.query"].attributes["agent.query.outcome"] == "ok"
+    assert by_name["agent.query"].attributes["agent.sql"]  # non-empty SQL
+    assert by_name["agent.answer"].attributes["agent.answer.terminal_error"] is False
+
+
+def test_graph_retry_path_records_two_query_spans(
+    built_db: Path,
+    fake_llm_retry_then_succeed: FakeToolCallingChatModel,
+    captured_spans: InMemorySpanExporter,
+) -> None:
+    """When the first SQL attempt fails and the graph retries, we should see
+    two agent.query spans — the first marked with an error outcome, the second
+    marked ok. The think node also fires twice. Trace shape directly mirrors
+    the retry-loop topology."""
+    graph = build_graph(llm=fake_llm_retry_then_succeed, db=_db(built_db))
+    _invoke(graph, "Which country had the highest life expectancy in 2020?")
+
+    spans = captured_spans.get_finished_spans()
+    queries = [s for s in spans if s.name == "agent.query"]
+    thinks = [s for s in spans if s.name == "agent.think"]
+    assert len(queries) == 2
+    assert len(thinks) == 2
+
+    # First query carries an error outcome (bogus SQL ran and failed);
+    # second query is the successful retry.
+    outcomes = [q.attributes.get("agent.query.outcome") for q in queries]
+    assert "ok" in outcomes
+    # The non-ok one should mention either execution_error or validation_rejected
+    non_ok = [o for o in outcomes if o != "ok"]
+    assert non_ok and non_ok[0] in ("execution_error", "validation_rejected")
+    # And the second think should be marked as a replan, not the initial discovery
+    branches = [t.attributes.get("agent.think.branch") for t in thinks]
+    assert "replan" in branches
 
 
 def test_prose_only_query_response_routes_to_retry(built_db: Path) -> None:

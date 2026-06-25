@@ -19,6 +19,15 @@ dependencies = [
   "pandas>=2.0",
   "python-dotenv>=1.0",
   "sqlglot>=23.0",
+  # Agent-level OTel tracing. The agent emits one parent span per question
+  # (agent.ask) plus per-node spans (agent.think / agent.query / agent.answer).
+  # HTTPXClientInstrumentor injects traceparent on the anthropic SDK's outbound
+  # HTTP, so yallmap's LLM spans become children of ours in Langfuse. No-op
+  # at runtime if OTEL_EXPORTER_OTLP_ENDPOINT is unset (the dev / test path).
+  "opentelemetry-api>=1.30",
+  "opentelemetry-sdk>=1.30",
+  "opentelemetry-exporter-otlp-proto-http>=1.30",
+  "opentelemetry-instrumentation-httpx>=0.50b0",
 ]
 
 [project.optional-dependencies]

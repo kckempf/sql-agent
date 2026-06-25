@@ -247,6 +247,20 @@ input/output panels show the actual messages the model saw and produced
 `CAPTURE_LLM_CONTENT=false` in `.env` for sensitive runs to opt out without
 touching the gateway config.
 
+**Agent-level spans.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` (plus the matching
+`OTEL_EXPORTER_OTLP_HEADERS` for Langfuse auth — see `.env.example`) and the
+agent itself emits one parent span per question (`agent.ask`) with per-node
+children (`agent.think`, `agent.query`, `agent.answer`). The think/query
+spans carry the branch taken and the outcome (`agent.think.branch =
+discover|plan|replan`, `agent.query.outcome = ok|execution_error|
+validation_rejected|no_tool_call|tool_budget_exhausted`); the query span
+also tags the final SQL. yallmap's LLM spans become grandchildren of those
+nodes via W3C trace context propagation — `HTTPXClientInstrumentor` injects
+`traceparent` on the anthropic SDK's outbound HTTP calls, yallmap's HTTP
+server reads it, and the trace tree assembles itself. The whole layer is a
+no-op if the env var is unset, so `pytest` and offline REPL sessions run
+with zero OTel overhead.
+
 ### Swap in a local model
 
 yallmap's default router sends model names matching `^ollama/` to a local
@@ -349,6 +363,7 @@ src/sql_agent/
   prompts.py     System prompts (think / query / answer) + glossary builder
   retrieval.py   IndicatorRetriever — Ollama-embedded catalog + cosine top-k
   safe_sql.py    Read-only URI + sqlglot allowlist + row cap / statement timeout
+  observability.py  OTel init + module tracer; httpx auto-instrumentation
   graph.py       StateGraph + node functions
   eval.py        Row-shape comparator (matches_reference / rows_equal)
   cli.py         REPL entry point

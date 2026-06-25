@@ -28,6 +28,7 @@ from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 
+from .observability import tracer
 from .safe_sql import SQLValidationError, execute_safely
 from .prompts import (
     ANSWER_PROMPT,
@@ -193,42 +194,53 @@ def _think(
     db: SQLDatabase,
     retriever: IndicatorRetriever | None,
 ) -> dict[str, Any]:
-    # Populate retrieved_indicators once on the first pass through think.
-    # Subsequent retries reuse it from state — no point re-embedding the
-    # same question multiple times across retries.
-    retrieved = state.get("retrieved_indicators")
-    if retrieved is None and retriever is not None:
-        retrieved = retriever.retrieve(state["question"], k=RETRIEVAL_TOP_K)
-    # Build the prompt slice with whatever we have (may still be None →
-    # _glossary_from_state falls back to DOMAIN_GLOSSARY).
-    effective_state = {**state, "retrieved_indicators": retrieved}
-    glossary = _glossary_from_state(effective_state)
+    # Span attributes are set after the work so we can record whether this
+    # pass took the discover / replan / plan branch — useful for telling
+    # "first pass cost" from "retry cost" in the trace UI.
+    with tracer.start_as_current_span("agent.think") as span:
+        span.set_attribute("agent.node", "think")
+        span.set_attribute("agent.retries", state.get("retries", 0))
 
-    schema_notes = state.get("discovered_schema")
-    if not schema_notes:
-        # Initial call, no cached schema → discover via tool loop
-        schema_notes, scratchpad = _discover_schema(
-            llm, db, state["question"], glossary
-        )
+        # Populate retrieved_indicators once on the first pass through think.
+        # Subsequent retries reuse it from state — no point re-embedding the
+        # same question multiple times across retries.
+        retrieved = state.get("retrieved_indicators")
+        if retrieved is None and retriever is not None:
+            retrieved = retriever.retrieve(state["question"], k=RETRIEVAL_TOP_K)
+            span.set_attribute("agent.retrieval.k", len(retrieved))
+        # Build the prompt slice with whatever we have (may still be None →
+        # _glossary_from_state falls back to DOMAIN_GLOSSARY).
+        effective_state = {**state, "retrieved_indicators": retrieved}
+        glossary = _glossary_from_state(effective_state)
+
+        schema_notes = state.get("discovered_schema")
+        if not schema_notes:
+            # Initial call, no cached schema → discover via tool loop
+            span.set_attribute("agent.think.branch", "discover")
+            schema_notes, scratchpad = _discover_schema(
+                llm, db, state["question"], glossary
+            )
+            return {
+                "discovered_schema": schema_notes,
+                "retrieved_indicators": retrieved,
+                "scratchpad": scratchpad,
+                "error": None,
+                "retries": state.get("retries", 0),
+            }
+        if state.get("error"):
+            # Retry after SQL failure
+            span.set_attribute("agent.think.branch", "replan")
+            scratchpad = _replan(llm, state, schema_notes, glossary)
+        else:
+            # Pre-seeded schema, no failure — straight plan (test path, mostly)
+            span.set_attribute("agent.think.branch", "plan")
+            scratchpad = _plan_with_schema(llm, state["question"], schema_notes, glossary)
         return {
-            "discovered_schema": schema_notes,
             "retrieved_indicators": retrieved,
             "scratchpad": scratchpad,
             "error": None,
             "retries": state.get("retries", 0),
         }
-    if state.get("error"):
-        # Retry after SQL failure
-        scratchpad = _replan(llm, state, schema_notes, glossary)
-    else:
-        # Pre-seeded schema, no failure — straight plan (test path, mostly)
-        scratchpad = _plan_with_schema(llm, state["question"], schema_notes, glossary)
-    return {
-        "retrieved_indicators": retrieved,
-        "scratchpad": scratchpad,
-        "error": None,
-        "retries": state.get("retries", 0),
-    }
 
 
 def _query_tools(
@@ -266,6 +278,18 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
     This is the canonical LangGraph SQL pattern — the SQL arrives via a
     typed tool-call argument, so models that mix prose with SQL (qwen
     variants) can't contaminate the executed string."""
+    # All early returns below run *inside* this span — the with-block
+    # contains the whole node body. Attributes are set at the end so the
+    # final span captures the actual outcome (sql, error, or budget bust).
+    with tracer.start_as_current_span("agent.query") as span:
+        span.set_attribute("agent.node", "query")
+        span.set_attribute("agent.retries", state.get("retries", 0))
+        return _query_body(state, llm, db, span)
+
+
+def _query_body(state: AgentState, llm: BaseChatModel, db: SQLDatabase, span: Any) -> dict[str, Any]:
+    """Inner body of _query so the with-block stays readable. `span` is the
+    active agent.query span — attributes get set here as outcome becomes known."""
     planning = "\n".join(state.get("scratchpad", [])) or "(no planning notes)"
     discovered = state.get("discovered_schema") or ""
 
@@ -293,6 +317,7 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
         # re-plan with the original question (no SQL error to feed back).
         if not tool_calls:
             scratchpad.append(f"[query] no tool call: {response.content[:200]}")
+            span.set_attribute("agent.query.outcome", "no_tool_call")
             return {
                 "sql": None,
                 "error": "model returned no tool call (expected sql_db_query)",
@@ -323,6 +348,7 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
             msgs.append(ToolMessage(content=result, tool_call_id=tc["id"]))
 
     if not sql:
+        span.set_attribute("agent.query.outcome", "tool_budget_exhausted")
         return {
             "sql": None,
             "error": "model exceeded tool budget without calling sql_db_query",
@@ -330,9 +356,11 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
             "scratchpad": scratchpad,
         }
 
+    span.set_attribute("agent.sql", sql)
     try:
         result = execute_safely(db, sql)
         rows = str(result)
+        span.set_attribute("agent.query.outcome", "ok")
         return {
             "sql": sql,
             "rows": rows,
@@ -344,6 +372,8 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
         # think node knows this isn't a SQL bug — it's a forbidden
         # statement type. Different fix from a column-name typo.
         msg = f"SQL rejected by safety check: {exc}"
+        span.set_attribute("agent.query.outcome", "validation_rejected")
+        span.set_attribute("agent.error", msg)
         return {
             "sql": sql,
             "error": msg,
@@ -351,6 +381,8 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
             "scratchpad": scratchpad + [f"[reject] {msg}"],
         }
     except Exception as exc:
+        span.set_attribute("agent.query.outcome", "execution_error")
+        span.set_attribute("agent.error", str(exc))
         return {
             "sql": sql,
             "error": str(exc),
@@ -360,26 +392,33 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
 
 
 def _answer(state: AgentState, llm: Runnable) -> dict[str, Any]:
-    # Row values are untrusted: a database cell can hold attacker-controlled
-    # text in a real deployment. The <query_result> tags + the matching
-    # instruction in ANSWER_PROMPT establish a data/instruction boundary the
-    # model can rely on — paired with the cell-sanitization step in
-    # safe_sql.execute_safely (strips control chars / bidi overrides), this
-    # is the prompt-injection defense layer.
-    rows = state.get("rows")
-    rows_block = str(rows) if rows is not None else "(no rows)"
-    context = (
-        f"Question: {state['question']}\n"
-        f"SQL: {state.get('sql') or '(none)'}\n"
-        f"Result:\n<query_result>\n{rows_block}\n</query_result>\n"
-        f"Error: {state.get('error') or 'none'}\n"
-    )
-    msgs: list = [
-        SystemMessage(content=ANSWER_PROMPT),
-        HumanMessage(content=context),
-    ]
-    response = llm.invoke(msgs)
-    return {"answer": response.content}
+    with tracer.start_as_current_span("agent.answer") as span:
+        span.set_attribute("agent.node", "answer")
+        span.set_attribute("agent.retries", state.get("retries", 0))
+        span.set_attribute(
+            "agent.answer.terminal_error", bool(state.get("error"))
+        )
+
+        # Row values are untrusted: a database cell can hold attacker-controlled
+        # text in a real deployment. The <query_result> tags + the matching
+        # instruction in ANSWER_PROMPT establish a data/instruction boundary the
+        # model can rely on — paired with the cell-sanitization step in
+        # safe_sql.execute_safely (strips control chars / bidi overrides), this
+        # is the prompt-injection defense layer.
+        rows = state.get("rows")
+        rows_block = str(rows) if rows is not None else "(no rows)"
+        context = (
+            f"Question: {state['question']}\n"
+            f"SQL: {state.get('sql') or '(none)'}\n"
+            f"Result:\n<query_result>\n{rows_block}\n</query_result>\n"
+            f"Error: {state.get('error') or 'none'}\n"
+        )
+        msgs: list = [
+            SystemMessage(content=ANSWER_PROMPT),
+            HumanMessage(content=context),
+        ]
+        response = llm.invoke(msgs)
+        return {"answer": response.content}
 
 
 def _should_retry(state: AgentState) -> str:

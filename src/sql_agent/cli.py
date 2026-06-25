@@ -11,6 +11,7 @@ from langchain_community.utilities import SQLDatabase
 from .data import build_database
 from .graph import build_graph
 from .llm import build_llm
+from .observability import init_telemetry, tracer
 from .retrieval import IndicatorRetriever
 from .safe_sql import read_only_uri
 
@@ -37,6 +38,10 @@ def _maybe_build_retriever(db_path: Path) -> IndicatorRetriever | None:
 
 def main() -> int:
     load_dotenv()
+    # init_telemetry must run before build_llm so HTTPXClientInstrumentor is
+    # in place when the anthropic SDK's httpx client is constructed — a late
+    # init wouldn't wrap the already-created client.
+    init_telemetry()
     db, db_path = _ensure_db()
     retriever = _maybe_build_retriever(db_path)
     llm, session_id = build_llm()
@@ -54,14 +59,25 @@ def main() -> int:
             if not question:
                 continue
 
-            seen = 0
-            final: dict | None = None
-            for chunk in graph.stream({"question": question}, stream_mode="values"):
-                final = chunk
-                pad = chunk.get("scratchpad", [])
-                while seen < len(pad):
-                    print(pad[seen])
-                    seen += 1
+            # Each question gets its own root span so the trace tree maps
+            # 1:1 to "one question." session.id is set as an attribute so
+            # Langfuse can group questions across a single REPL session.
+            with tracer.start_as_current_span("agent.ask") as span:
+                span.set_attribute("agent.question", question)
+                span.set_attribute("session.id", session_id)
+                seen = 0
+                final: dict | None = None
+                for chunk in graph.stream({"question": question}, stream_mode="values"):
+                    final = chunk
+                    pad = chunk.get("scratchpad", [])
+                    while seen < len(pad):
+                        print(pad[seen])
+                        seen += 1
+                if final and final.get("answer"):
+                    span.set_attribute("agent.retries", final.get("retries", 0))
+                    span.set_attribute(
+                        "agent.terminal_error", bool(final.get("error"))
+                    )
 
             if final and final.get("answer"):
                 print(f"\n{final['answer']}\n")
