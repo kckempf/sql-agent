@@ -51,11 +51,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from sql_agent.eval import (
     execute_sql,
     load_reference,
+    matches_reference,
     normalize_rows,
-    rows_equal,
 )
 from sql_agent.graph import build_graph
 from sql_agent.llm import build_llm
+from sql_agent.retrieval import IndicatorRetriever
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -96,7 +97,12 @@ def yallmap_up() -> bool:
 
 
 def run_one_trial(
-    model: str, question: str, db: SQLDatabase, db_path: Path, recursion_limit: int
+    model: str,
+    question: str,
+    db: SQLDatabase,
+    db_path: Path,
+    recursion_limit: int,
+    retriever: IndicatorRetriever | None,
 ) -> dict:
     """One agent invocation. Captures the final SQL, then re-executes it via
     sqlite3 to recover raw tuple rows for downstream comparison (db.run()
@@ -106,7 +112,7 @@ def run_one_trial(
     # Fresh session id per trial so each is a distinct session.id in Langfuse
     # — easy to point at a specific failure or a specific stable-but-wrong run.
     llm, session_id = build_llm()
-    graph = build_graph(llm=llm, db=db)
+    graph = build_graph(llm=llm, db=db, retriever=retriever)
 
     t0 = time.perf_counter()
     record: dict = {
@@ -158,9 +164,6 @@ def _grade_cell(trials: list[dict], reference: dict | None) -> dict:
     sigs: list = []
     correct_hits = 0
     compare_mode = reference["compare_mode"] if reference else None
-    ref_rows = (
-        [tuple(r) for r in reference["reference_rows"]] if reference else None
-    )
 
     for t in trials:
         rows = t.get("rows")
@@ -171,12 +174,13 @@ def _grade_cell(trials: list[dict], reference: dict | None) -> dict:
         # we don't know whether order is supposed to matter, but bag-equality
         # is the most permissive check that still flags duplicate-inflation.
         mode = compare_mode or "set"
-        sig = normalize_rows([tuple(r) for r in rows], mode)
+        tuple_rows = [tuple(r) for r in rows]
+        sig = normalize_rows(tuple_rows, mode)
         t["normalized"] = repr(sig)  # JSON-serializable
         sigs.append(sig)
-        if ref_rows is not None and rows_equal(
-            [tuple(r) for r in rows], ref_rows, compare_mode
-        ):
+        # matches_reference handles primary + accept_also; falls through
+        # cleanly when reference is None.
+        if reference is not None and matches_reference(tuple_rows, reference):
             correct_hits += 1
 
     n_with_rows = len(sigs)
@@ -207,6 +211,7 @@ def benchmark(
     recursion_limit: int,
     trials: int,
     reference: dict[int, dict] | None,
+    retriever: IndicatorRetriever | None,
 ) -> dict[str, list[dict]]:
     """Run every (model, question, trial). Print live progress per trial and
     summary per cell."""
@@ -222,7 +227,7 @@ def benchmark(
                     flush=True,
                     end="\r",
                 )
-                rec = run_one_trial(model, q, db, db_path, recursion_limit)
+                rec = run_one_trial(model, q, db, db_path, recursion_limit, retriever)
                 rec["question_id"] = qid
                 rec["trial"] = trial
                 cell_trials.append(rec)
@@ -349,6 +354,12 @@ def parse_args() -> argparse.Namespace:
         default=25,
         help="LangGraph recursion limit per invoke (default 25).",
     )
+    p.add_argument(
+        "--retrieval",
+        action="store_true",
+        help="Wire IndicatorRetriever (top-k indicators via Ollama embeddings) "
+             "into every trial. Off by default to preserve the baseline.",
+    )
     return p.parse_args()
 
 
@@ -384,10 +395,16 @@ def main() -> int:
             return 1
         reference = load_reference(ref_path)
 
+    retriever: IndicatorRetriever | None = None
+    if args.retrieval:
+        print("Building IndicatorRetriever (embedding indicator catalog via Ollama)…")
+        retriever = IndicatorRetriever(db_path=db_path)
+
     print(f"Models:    {len(models)}")
     print(f"Questions: {len(questions)} × {args.trials} trials = {len(questions) * args.trials} per model")
     print(f"DB:        {db_path}")
     print(f"Reference: {args.reference if reference else '(none — correctness disabled)'}")
+    print(f"Retrieval: {'on (top-k indicator catalog)' if retriever else 'off (full glossary)'}")
     print(f"Output:    {args.output}")
 
     results = benchmark(
@@ -398,6 +415,7 @@ def main() -> int:
         args.recursion_limit,
         args.trials,
         reference,
+        retriever,
     )
 
     out_path = Path(args.output)

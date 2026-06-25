@@ -15,6 +15,7 @@ import operator
 import re
 from typing import Annotated, Any, Callable, TypedDict
 
+from langchain_community.tools import QuerySQLDatabaseTool
 from langchain_community.tools.sql_database.tool import (
     InfoSQLDatabaseTool,
     ListSQLDatabaseTool,
@@ -35,11 +36,17 @@ from .prompts import (
     THINK_PLAIN_PROMPT,
     THINK_PROMPT,
     THINK_RETRY_PROMPT,
+    build_glossary,
 )
+from .retrieval import IndicatorRetriever
+
+
+RETRIEVAL_TOP_K = 8
 
 
 MAX_RETRIES = 2
 MAX_DISCOVERY_TOOL_CALLS = 6  # safety bound on the schema-discovery sub-loop
+MAX_QUERY_TOOL_CALLS = 4  # safety bound on the SQL tool-call sub-loop
 
 # Per-node temperature. The base llm (build_llm) is temperature=0 because the
 # dominant workload is structured output — tool-call JSON, SQL, the checker's
@@ -67,6 +74,11 @@ class AgentState(TypedDict, total=False):
     question: str
     scratchpad: Annotated[list[str], operator.add]
     discovered_schema: str | None  # populated by the first think() call
+    # Top-k catalog matches for `question`, populated once on the first
+    # think() pass when a retriever is wired in. Reused across retries so
+    # we don't re-embed on every pass. None means "no retriever — fall back
+    # to the full hand-written glossary."
+    retrieved_indicators: list[dict] | None
     sql: str | None
     rows: str | None
     error: str | None
@@ -74,21 +86,17 @@ class AgentState(TypedDict, total=False):
     retries: int
 
 
-def _extract_sql(raw: str) -> str:
-    """Strip a wrapping ```sql / ``` markdown fence if present.
+def _glossary_from_state(state: "AgentState") -> str:
+    """Pick the right glossary form for the current state.
 
-    Supported models follow "output only SQL" — we just clean up the one
-    common deviation (fenced output) and pass through everything else. If a
-    model emits non-SQL prose, the executor will surface a clear error and
-    the retry loop kicks in."""
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    return text
+    When retrieved_indicators is populated, render only those in the
+    indicator-list section (the retrieval path). When it's None, use the
+    full DOMAIN_GLOSSARY — the test path and the no-retriever fallback.
+    Computing this in one place keeps the four call sites consistent."""
+    retrieved = state.get("retrieved_indicators")
+    if retrieved is None:
+        return DOMAIN_GLOSSARY
+    return build_glossary(retrieved)
 
 
 def _schema_tools(db: SQLDatabase) -> list[BaseTool]:
@@ -96,7 +104,7 @@ def _schema_tools(db: SQLDatabase) -> list[BaseTool]:
 
 
 def _discover_schema(
-    llm: BaseChatModel, db: SQLDatabase, question: str
+    llm: BaseChatModel, db: SQLDatabase, question: str, glossary: str
 ) -> tuple[str, list[str]]:
     """Tool-call sub-loop: the model invokes list_tables / sql_db_schema as
     needed, then emits a plan in text. Bounded by MAX_DISCOVERY_TOOL_CALLS as
@@ -108,7 +116,7 @@ def _discover_schema(
     llm_with_tools = llm.bind_tools(tools)
 
     messages: list = [
-        SystemMessage(content=THINK_PROMPT.format(glossary=DOMAIN_GLOSSARY)),
+        SystemMessage(content=THINK_PROMPT.format(glossary=glossary)),
         HumanMessage(content=question),
     ]
     scratchpad: list[str] = []
@@ -143,11 +151,12 @@ def _plan_with_schema(
     llm: BaseChatModel,
     question: str,
     schema_notes: str,
+    glossary: str,
 ) -> list[str]:
     """Plan with cached schema and no error context (initial plan, tool-loop skipped)."""
     msgs: list = [
         SystemMessage(content=THINK_PLAIN_PROMPT.format(
-            glossary=DOMAIN_GLOSSARY,
+            glossary=glossary,
             schema_notes=schema_notes,
         )),
         HumanMessage(content=question),
@@ -160,10 +169,11 @@ def _replan(
     llm: BaseChatModel,
     state: AgentState,
     schema_notes: str,
+    glossary: str,
 ) -> list[str]:
     """Retry path: re-plan with the discovered schema + previous error in context."""
     prompt = THINK_RETRY_PROMPT.format(
-        glossary=DOMAIN_GLOSSARY,
+        glossary=glossary,
         schema_notes=_strip_sample_rows(schema_notes),
         previous_sql=state.get("sql") or "(none)",
         previous_error=state.get("error") or "(none)",
@@ -176,78 +186,160 @@ def _replan(
     return [f"[think] {response.content}"]
 
 
-def _think(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, Any]:
+def _think(
+    state: AgentState,
+    llm: BaseChatModel,
+    db: SQLDatabase,
+    retriever: IndicatorRetriever | None,
+) -> dict[str, Any]:
+    # Populate retrieved_indicators once on the first pass through think.
+    # Subsequent retries reuse it from state — no point re-embedding the
+    # same question multiple times across retries.
+    retrieved = state.get("retrieved_indicators")
+    if retrieved is None and retriever is not None:
+        retrieved = retriever.retrieve(state["question"], k=RETRIEVAL_TOP_K)
+    # Build the prompt slice with whatever we have (may still be None →
+    # _glossary_from_state falls back to DOMAIN_GLOSSARY).
+    effective_state = {**state, "retrieved_indicators": retrieved}
+    glossary = _glossary_from_state(effective_state)
+
     schema_notes = state.get("discovered_schema")
     if not schema_notes:
         # Initial call, no cached schema → discover via tool loop
-        schema_notes, scratchpad = _discover_schema(llm, db, state["question"])
+        schema_notes, scratchpad = _discover_schema(
+            llm, db, state["question"], glossary
+        )
         return {
             "discovered_schema": schema_notes,
+            "retrieved_indicators": retrieved,
             "scratchpad": scratchpad,
             "error": None,
             "retries": state.get("retries", 0),
         }
     if state.get("error"):
         # Retry after SQL failure
-        scratchpad = _replan(llm, state, schema_notes)
+        scratchpad = _replan(llm, state, schema_notes, glossary)
     else:
         # Pre-seeded schema, no failure — straight plan (test path, mostly)
-        scratchpad = _plan_with_schema(llm, state["question"], schema_notes)
+        scratchpad = _plan_with_schema(llm, state["question"], schema_notes, glossary)
     return {
+        "retrieved_indicators": retrieved,
         "scratchpad": scratchpad,
         "error": None,
         "retries": state.get("retries", 0),
     }
 
 
-def _check_sql(llm: BaseChatModel, db: SQLDatabase, sql: str, schema_notes: str) -> str:
-    """Run the SQL through a schema- and dialect-aware LLM linter before execution.
+def _query_tools(
+    llm: BaseChatModel, db: SQLDatabase, schema_notes: str
+) -> dict[str, BaseTool]:
+    """The two tools bound inside _query.
 
-    Catches three classes of issues: SQLite functions that don't exist (CORR
-    etc.), classic SQL mistakes (NOT IN with NULL, etc.), and column-name
-    hallucinations against the actual schema. Extra LLM call per attempt, but
-    cheaper than a failed execution + retry. Returns the possibly-corrected SQL.
-
-    We pre-substitute the schema into the template (via the __SCHEMA__ marker)
-    so LangChain's prompt engine sees only its own {query}/{dialect} placeholders."""
-    template = QUERY_CHECK_TEMPLATE.replace(
+    - sql_db_query_checker: schema-aware LLM linter. Optional for the model
+      to call; catches dialect issues (CORR, STDDEV), classic SQL mistakes
+      (NOT IN with NULL), and column-name hallucinations against the schema.
+      We pre-substitute schema into the template via the __SCHEMA__ marker.
+    - sql_db_query: how the model commits the final SQL. We bind it for the
+      structured-argument channel (tc['args']['query']) — guaranteed clean
+      SQL because it's a typed JSON field, not free-form text. We don't
+      actually invoke this tool; on receipt, we extract the query and run
+      it ourselves so the error boundary is under our control (lets us
+      surface execution errors into state['error'] for the retry loop)."""
+    checker_template = QUERY_CHECK_TEMPLATE.replace(
         "__SCHEMA__",
         _strip_sample_rows(schema_notes) or "(schema not available)",
     )
-    checker = QuerySQLCheckerTool(db=db, llm=llm, template=template)
-    raw = checker.invoke({"query": sql})
-    return _extract_sql(raw)
+    return {
+        "sql_db_query_checker": QuerySQLCheckerTool(
+            db=db, llm=llm, template=checker_template
+        ),
+        "sql_db_query": QuerySQLDatabaseTool(db=db),
+    }
 
 
 def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, Any]:
+    """Tool-call sub-loop. Mirrors _discover_schema's structure: bind tools,
+    invoke, dispatch on tool_calls. Loop exits when the model calls
+    sql_db_query (final SQL) or when the call budget is exhausted.
+
+    This is the canonical LangGraph SQL pattern — the SQL arrives via a
+    typed tool-call argument, so models that mix prose with SQL (qwen
+    variants) can't contaminate the executed string."""
     planning = "\n".join(state.get("scratchpad", [])) or "(no planning notes)"
     discovered = state.get("discovered_schema") or ""
+
+    tools_by_name = _query_tools(llm, db, discovered)
+    llm_with_tools = llm.bind_tools(list(tools_by_name.values()))
+
     msgs: list = [
         SystemMessage(content=QUERY_PROMPT.format(
-            glossary=DOMAIN_GLOSSARY,
+            glossary=_glossary_from_state(state),
             schema_notes=_strip_sample_rows(discovered) or "(none — schema not discovered)",
             planning=planning,
         )),
         HumanMessage(content=state["question"]),
     ]
-    response = llm.invoke(msgs)
-    sql = _extract_sql(response.content)
-    checked = _check_sql(llm, db, sql, discovered)
-    scratchpad = [f"[query] {sql}"]
-    if checked.strip() != sql.strip():
-        scratchpad.append(f"[check] rewrote → {checked}")
+    scratchpad: list[str] = []
+    sql: str | None = None
+
+    for _ in range(MAX_QUERY_TOOL_CALLS):
+        response = llm_with_tools.invoke(msgs)
+        msgs.append(response)
+        tool_calls = getattr(response, "tool_calls", None) or []
+
+        # The model emitted prose instead of a tool call — treat as a soft
+        # failure that goes back through the retry loop. The think node will
+        # re-plan with the original question (no SQL error to feed back).
+        if not tool_calls:
+            scratchpad.append(f"[query] no tool call: {response.content[:200]}")
+            return {
+                "sql": None,
+                "error": "model returned no tool call (expected sql_db_query)",
+                "retries": state.get("retries", 0) + 1,
+                "scratchpad": scratchpad,
+            }
+
+        # If any of this turn's tool calls is the commit, use it. A model can
+        # call the checker and the query tool in one turn — we honor the SQL
+        # commit and skip executing other side calls.
+        commit = next((tc for tc in tool_calls if tc["name"] == "sql_db_query"), None)
+        if commit:
+            sql = commit["args"].get("query")
+            scratchpad.append(f"[query] {sql}")
+            break
+
+        # No commit yet — process the side calls (typically sql_db_query_checker)
+        # and feed results back so the model can refine on the next turn.
+        for tc in tool_calls:
+            name = tc["name"]
+            args = tc.get("args") or {}
+            tool = tools_by_name.get(name)
+            try:
+                result = "unknown tool" if tool is None else str(tool.invoke(args))
+            except Exception as exc:  # noqa: BLE001
+                result = f"tool error: {exc}"
+            scratchpad.append(f"[check] {name}({args}) → {result[:200]}")
+            msgs.append(ToolMessage(content=result, tool_call_id=tc["id"]))
+
+    if not sql:
+        return {
+            "sql": None,
+            "error": "model exceeded tool budget without calling sql_db_query",
+            "retries": state.get("retries", 0) + 1,
+            "scratchpad": scratchpad,
+        }
 
     try:
-        rows = db.run(checked)
+        rows = db.run(sql)
         return {
-            "sql": checked,
+            "sql": sql,
             "rows": rows,
             "error": None,
             "scratchpad": scratchpad + [f"[result] {str(rows)[:200]}"],
         }
     except Exception as exc:
         return {
-            "sql": checked,
+            "sql": sql,
             "error": str(exc),
             "retries": state.get("retries", 0) + 1,
             "scratchpad": scratchpad + [f"[error] {exc}"],
@@ -275,12 +367,22 @@ def _should_retry(state: AgentState) -> str:
     return "answer"
 
 
-def build_graph(llm: BaseChatModel, db: SQLDatabase) -> Callable[[dict[str, Any]], dict[str, Any]]:
+def build_graph(
+    llm: BaseChatModel,
+    db: SQLDatabase,
+    retriever: IndicatorRetriever | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Return a compiled langgraph runnable.
 
     Call sites: `graph.invoke({"question": "..."})` — all other state fields
     default to None / [] / 0 inside the nodes. Pre-seeding `discovered_schema`
-    in the input state skips the introspection loop (useful for tests)."""
+    in the input state skips the introspection loop (useful for tests).
+
+    `retriever=None` keeps the original prompt-stuffing behavior: every node
+    sees the full 28-indicator glossary. Pass an IndicatorRetriever to switch
+    to the production pattern — top-k semantic matches injected into the
+    glossary instead of the full list. The retrieval happens once at first
+    think() and is cached in state for all subsequent nodes / retries."""
     # Bind a per-node temperature only on the answer node — see
     # ANSWER_TEMPERATURE comment above. `.bind()` returns a RunnableBinding
     # that forwards the kwarg on every .invoke(); think/query/checker keep
@@ -288,7 +390,7 @@ def build_graph(llm: BaseChatModel, db: SQLDatabase) -> Callable[[dict[str, Any]
     answer_llm = llm.bind(temperature=ANSWER_TEMPERATURE)
 
     g: StateGraph = StateGraph(AgentState)
-    g.add_node("think", lambda s: _think(s, llm, db))
+    g.add_node("think", lambda s: _think(s, llm, db, retriever))
     g.add_node("query", lambda s: _query(s, llm, db))
     g.add_node("answer", lambda s: _answer(s, answer_llm))
 

@@ -2,9 +2,42 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.language_models.fake_chat_models import (
+    FakeListChatModel,
+    FakeMessagesListChatModel,
+)
+from langchain_core.messages import AIMessage
 
 from sql_agent.data import build_database
+
+
+class FakeToolCallingChatModel(FakeMessagesListChatModel):
+    """Fake model that scripts AIMessage responses (including ones with
+    tool_calls) and no-ops `bind_tools` so the graph's tool-binding works
+    against it.
+
+    The real graph calls `llm.bind_tools(tools)` inside `_query` and
+    `_discover_schema`. The fake doesn't validate tool schemas — it just
+    emits the next scripted AIMessage, which may itself contain tool_calls.
+    Returning self from bind_tools is therefore a safe no-op."""
+
+    def bind_tools(self, tools, **kwargs):  # noqa: ARG002 — intentionally ignored
+        return self
+
+
+def _query_tool_call(sql: str, call_id: str = "call_1") -> AIMessage:
+    """Helper: an AIMessage whose only tool_call is sql_db_query(query=<sql>)."""
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "sql_db_query",
+                "args": {"query": sql},
+                "id": call_id,
+                "type": "tool_call",
+            }
+        ],
+    )
 
 
 # Long-format seed: 3 countries × 2 indicators × 2 years = 12 rows.
@@ -104,49 +137,52 @@ FAKE_DISCOVERED_SCHEMA = (
 
 
 @pytest.fixture
-def fake_llm_happy_path() -> FakeListChatModel:
-    # Trace: think → query (writes SQL) → check (echoes SQL) → answer
-    return FakeListChatModel(
+def fake_llm_happy_path() -> FakeToolCallingChatModel:
+    # Trace: think (plan text) → query (sql_db_query tool_call) → answer (text)
+    return FakeToolCallingChatModel(
         responses=[
-            "Need to JOIN countries, observations, indicators on the life "
-            "expectancy code SP.DYN.LE00.IN for year=2020, sort by value DESC.",
-            HAPPY_PATH_SQL,
-            HAPPY_PATH_SQL,  # checker echoes — nothing to fix
-            "Japan had the highest life expectancy in 2020, at 84.6 years.",
+            AIMessage(content=(
+                "Need to JOIN countries, observations, indicators on the life "
+                "expectancy code SP.DYN.LE00.IN for year=2020, sort by value DESC."
+            )),
+            _query_tool_call(HAPPY_PATH_SQL),
+            AIMessage(content="Japan had the highest life expectancy in 2020, at 84.6 years."),
         ]
     )
 
 
 @pytest.fixture
-def fake_llm_retry_then_succeed() -> FakeListChatModel:
-    # Trace: think_1 → query_1 (bad SQL) → check_1 (echoes — bad column is not
-    # a SQL-level error the checker catches) → execute fails →
-    # think_2 → query_2 (good SQL) → check_2 (echoes) → answer
-    return FakeListChatModel(
+def fake_llm_retry_then_succeed() -> FakeToolCallingChatModel:
+    # Trace: think_1 → query_1 (bad SQL via tool_call) → execute fails →
+    #        think_2 → query_2 (good SQL via tool_call) → answer
+    return FakeToolCallingChatModel(
         responses=[
-            "Plan: query max life_expectancy for 2020 via JOIN on indicators.",
-            "SELECT name, bogus_column FROM countries WHERE year = 2020;",
-            "SELECT name, bogus_column FROM countries WHERE year = 2020;",  # checker echo
-            "Reconsider: bogus column does not exist; need to JOIN observations + indicators.",
-            HAPPY_PATH_SQL,
-            HAPPY_PATH_SQL,  # checker echo
-            "Japan had the highest life expectancy in 2020.",
+            AIMessage(content="Plan: query max life_expectancy for 2020 via JOIN on indicators."),
+            _query_tool_call(
+                "SELECT name, bogus_column FROM countries WHERE year = 2020;"
+            ),
+            AIMessage(content=(
+                "Reconsider: bogus column does not exist; need to JOIN observations + indicators."
+            )),
+            _query_tool_call(HAPPY_PATH_SQL),
+            AIMessage(content="Japan had the highest life expectancy in 2020."),
         ]
     )
 
 
 @pytest.fixture
-def fake_llm_always_fails() -> FakeListChatModel:
-    # Trace: think_1 → query_1 → check_1 → execute fails → think_2 → query_2 →
-    #        check_2 → execute fails (budget exhausted) → answer
-    return FakeListChatModel(
+def fake_llm_always_fails() -> FakeToolCallingChatModel:
+    # Trace: think_1 → query_1 (tool_call) → fails → think_2 → query_2 (tool_call) →
+    #        fails (budget exhausted) → answer
+    return FakeToolCallingChatModel(
         responses=[
-            "Plan attempt 1.",
-            "SELECT * FROM nonexistent_table;",
-            "SELECT * FROM nonexistent_table;",  # checker echo
-            "Plan attempt 2.",
-            "SELECT * FROM still_nonexistent;",
-            "SELECT * FROM still_nonexistent;",  # checker echo
-            "I was unable to answer this question — the schema does not contain the expected tables.",
+            AIMessage(content="Plan attempt 1."),
+            _query_tool_call("SELECT * FROM nonexistent_table;"),
+            AIMessage(content="Plan attempt 2."),
+            _query_tool_call("SELECT * FROM still_nonexistent;"),
+            AIMessage(content=(
+                "I was unable to answer this question — the schema does not "
+                "contain the expected tables."
+            )),
         ]
     )

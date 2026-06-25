@@ -1,10 +1,10 @@
 from pathlib import Path
 
 from langchain_community.utilities import SQLDatabase
-from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.messages import AIMessage
 
 from sql_agent.graph import build_graph
-from tests.conftest import FAKE_DISCOVERED_SCHEMA
+from conftest import FAKE_DISCOVERED_SCHEMA, FakeToolCallingChatModel
 
 
 def _db(built_db: Path) -> SQLDatabase:
@@ -13,11 +13,11 @@ def _db(built_db: Path) -> SQLDatabase:
 
 def _invoke(graph, question: str) -> dict:
     """Topology-test helper: pre-seed `discovered_schema` so the think node
-    skips its tool-call loop and we can keep using FakeListChatModel."""
+    skips its tool-call loop and we can keep using FakeToolCallingChatModel."""
     return graph.invoke({"question": question, "discovered_schema": FAKE_DISCOVERED_SCHEMA})
 
 
-def test_happy_path_produces_answer(built_db: Path, fake_llm_happy_path: FakeListChatModel) -> None:
+def test_happy_path_produces_answer(built_db: Path, fake_llm_happy_path: FakeToolCallingChatModel) -> None:
     graph = build_graph(llm=fake_llm_happy_path, db=_db(built_db))
     final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
@@ -29,7 +29,7 @@ def test_happy_path_produces_answer(built_db: Path, fake_llm_happy_path: FakeLis
     assert final["retries"] == 0
 
 
-def test_retry_path_recovers_after_bad_sql(built_db: Path, fake_llm_retry_then_succeed: FakeListChatModel) -> None:
+def test_retry_path_recovers_after_bad_sql(built_db: Path, fake_llm_retry_then_succeed: FakeToolCallingChatModel) -> None:
     graph = build_graph(llm=fake_llm_retry_then_succeed, db=_db(built_db))
     final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
@@ -40,10 +40,99 @@ def test_retry_path_recovers_after_bad_sql(built_db: Path, fake_llm_retry_then_s
     assert any("error" in line.lower() or "bogus" in line.lower() for line in final["scratchpad"])
 
 
-def test_retry_budget_terminates(built_db: Path, fake_llm_always_fails: FakeListChatModel) -> None:
+def test_retry_budget_terminates(built_db: Path, fake_llm_always_fails: FakeToolCallingChatModel) -> None:
     graph = build_graph(llm=fake_llm_always_fails, db=_db(built_db))
     final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
     assert final["retries"] == 2
     assert final["answer"]
     assert final["error"] is not None
+
+
+class _StubRetriever:
+    """Records `retrieve()` calls and returns a fixed list — lets the test
+    confirm the graph calls the retriever once with the user's question and
+    threads the result into both state and the LLM prompt."""
+
+    def __init__(self, indicators: list[dict]):
+        self._indicators = indicators
+        self.calls: list[tuple[str, int]] = []
+
+    def retrieve(self, question: str, k: int = 8) -> list[dict]:
+        self.calls.append((question, k))
+        return list(self._indicators)
+
+
+def test_retriever_threads_topk_into_state(
+    built_db: Path, fake_llm_happy_path: FakeToolCallingChatModel
+) -> None:
+    """When a retriever is wired in, the graph must:
+    - call retrieve(question) exactly once on the first think pass,
+    - store retrieved_indicators in state for downstream nodes + tracing.
+
+    The downstream effect (prompt only contains the retrieved subset, not the
+    full glossary) is exercised separately by test_retriever_swaps_glossary_section."""
+    retrieved = [
+        {"code": "SP.DYN.LE00.IN", "name": "Life expectancy at birth (years)", "topic": "Demographics"},
+        {"code": "SP.POP.TOTL", "name": "Population, total", "topic": "Demographics"},
+    ]
+    retriever = _StubRetriever(retrieved)
+    graph = build_graph(llm=fake_llm_happy_path, db=_db(built_db), retriever=retriever)
+    final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
+
+    # The retriever was consulted once on the question (not per-node, not per-retry).
+    assert len(retriever.calls) == 1
+    assert retriever.calls[0][0] == "Which country had the highest life expectancy in 2020?"
+
+    # State carries the retrieved subset for downstream introspection / tracing.
+    assert final["retrieved_indicators"] == retrieved
+
+
+def test_retriever_swaps_glossary_section() -> None:
+    """The graph's `_glossary_from_state` helper is the integration seam between
+    retrieval and prompts: when retrieved_indicators is populated, prompts must
+    render only those, not the full 28-indicator glossary. This is the
+    distractor-suppression behavior that motivates the retriever."""
+    from sql_agent.graph import _glossary_from_state
+
+    retrieved = [
+        {"code": "SP.DYN.LE00.IN", "name": "Life expectancy at birth (years)", "topic": "Demographics"},
+    ]
+    glossary = _glossary_from_state({"retrieved_indicators": retrieved})
+
+    assert "SP.DYN.LE00.IN" in glossary
+    # SH.STA.MMRT is in the full glossary but not our retrieved subset.
+    assert "SH.STA.MMRT" not in glossary
+
+    # Sanity-check the fallback path: no retrieved → full glossary.
+    full = _glossary_from_state({"retrieved_indicators": None})
+    assert "SH.STA.MMRT" in full
+    assert "SP.DYN.LE00.IN" in full
+
+
+def test_prose_only_query_response_routes_to_retry(built_db: Path) -> None:
+    """When the model emits plain text instead of a sql_db_query tool_call,
+    _query must NOT try to execute the prose as SQL (that was the qwen
+    prose-leak bug). It should treat it as a soft failure that triggers the
+    retry loop. After the budget is spent, the graph still terminates with
+    an answer + error set."""
+    # think_1 (plain) → query_1 emits prose, no tool_call → retry →
+    # think_2 (plain) → query_2 emits prose again → budget out → answer
+    llm = FakeToolCallingChatModel(
+        responses=[
+            AIMessage(content="Plan attempt 1."),
+            AIMessage(content="Okay, the query is SELECT * FROM countries LIMIT 1;"),
+            AIMessage(content="Plan attempt 2 — try again."),
+            AIMessage(content="Looking at the schema, I'd write: SELECT name FROM countries;"),
+            AIMessage(content="I was unable to produce a usable query."),
+        ]
+    )
+    graph = build_graph(llm=llm, db=_db(built_db))
+    final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
+
+    assert final["retries"] == 2
+    assert final["answer"]
+    assert final["error"] is not None
+    assert "tool call" in final["error"].lower()
+    # Critical guarantee: prose was never executed as SQL — sql stays None.
+    assert final.get("sql") is None

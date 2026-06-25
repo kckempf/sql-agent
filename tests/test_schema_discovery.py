@@ -14,6 +14,7 @@ from langchain_community.utilities import SQLDatabase
 from langchain_core.messages import AIMessage
 
 from sql_agent.graph import _discover_schema, _strip_sample_rows
+from sql_agent.prompts import DOMAIN_GLOSSARY
 
 
 class FakeToolCallingChatModel:
@@ -89,7 +90,10 @@ def test_discover_schema_runs_tool_loop(built_db: Path) -> None:
     )
 
     schema_notes, scratchpad = _discover_schema(
-        llm=llm, db=db, question="Which country had the highest life expectancy in 2020?"
+        llm=llm,
+        db=db,
+        question="Which country had the highest life expectancy in 2020?",
+        glossary=DOMAIN_GLOSSARY,
     )
 
     assert "sql_db_list_tables" in schema_notes
@@ -120,7 +124,7 @@ def test_discover_schema_budget_bound(built_db: Path) -> None:
     )
 
     schema_notes, scratchpad = _discover_schema(
-        llm=llm, db=db, question="anything"
+        llm=llm, db=db, question="anything", glossary=DOMAIN_GLOSSARY
     )
 
     # Loop bounded at MAX_DISCOVERY_TOOL_CALLS (currently 6).

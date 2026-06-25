@@ -8,10 +8,13 @@ inline is a *domain glossary* of facts not derivable from `information_schema`:
 the WDI indicator codes, region names, and income-group names. Those would be
 unguessable by pure schema introspection."""
 
-DOMAIN_GLOSSARY = """\
+_GLOSSARY_PRELUDE = """\
 Domain: World Bank World Development Indicators (curated subset, 1960-2023,
 217 countries, 28 indicators). SQLite syntax.
 
+"""
+
+_FULL_INDICATOR_SECTION = """\
 Available indicator codes (use the code, never guess one):
   Demographics:
     SP.POP.TOTL              Population, total
@@ -48,6 +51,9 @@ Available indicator codes (use the code, never guess one):
     AG.LND.FRST.ZS           Forest area (% of land area)
   Governance:
     MS.MIL.XPND.GD.ZS        Military expenditure (% of GDP)
+"""
+
+_GLOSSARY_TAIL = """\
 
 Region names (match exactly — note two have trailing spaces):
   "East Asia & Pacific", "Europe & Central Asia",
@@ -71,6 +77,37 @@ Standard JOIN shape (the schema is normalized — there's no `country_code` or
   WHERE i.code = '<one of the indicator codes above>'
     AND o.year BETWEEN ... AND ...
 
+Cross-period or cross-indicator comparisons (e.g. "change between year X and
+year Y", "indicator A vs indicator B in the same year"): use the slice-then-
+join CTE pattern. One CTE per (indicator, year) slice, each producing
+(country_id, value); join slices on country_id only.
+
+  WITH
+    a AS (
+      SELECT o.country_id, o.value AS v
+      FROM observations o
+      JOIN indicators i ON i.id = o.indicator_id
+      WHERE i.code = '<indicator>' AND o.year = <year_a>
+    ),
+    b AS (
+      SELECT o.country_id, o.value AS v
+      FROM observations o
+      JOIN indicators i ON i.id = o.indicator_id
+      WHERE i.code = '<indicator>' AND o.year = <year_b>
+    )
+  SELECT c.name, b.v - a.v
+  FROM a
+  JOIN b ON a.country_id = b.country_id
+  JOIN countries c ON c.id = a.country_id
+  ORDER BY (b.v - a.v) DESC LIMIT 5;
+
+Why this over a self-join on `observations`: each CTE bakes `i.code` into its
+slice, so the outer JOIN is just `country_id` — there is no second alias
+where the indicator filter could be forgotten. Self-joining `observations`
+twice and attaching one `indicators` JOIN is a common mistake that produces
+plausible-looking but wrong rows (a 2020 indicator value minus an unrelated
+2010 indicator value for the same country).
+
 SQLite dialect notes (this DB is SQLite — these functions DO NOT EXIST):
   - CORR(x, y)           → compute Pearson manually:
         (n*SUM(x*y) - SUM(x)*SUM(y)) /
@@ -87,6 +124,47 @@ SQLite dialect notes (this DB is SQLite — these functions DO NOT EXIST):
 Window functions (ROW_NUMBER, RANK, LAG, LEAD, SUM/AVG OVER) ARE supported.
 WITH/CTE is supported. Multi-CTE chains are fine.
 """
+
+
+def _format_retrieved_indicators(indicators: list[dict]) -> str:
+    """Render a retrieved subset as the indicator-list section of the glossary.
+
+    Flat layout (no topic grouping) because top-k is small enough that grouping
+    would just visually fragment a short list. The note tells the model the
+    list is a subset specifically chosen for the current question — keeps it
+    from anchoring on "this is everything available" when the candidate that
+    actually fits wasn't retrieved (rare; signal to widen k)."""
+    lines = [
+        "Available indicator codes (top matches for this question; use the code, never guess one):",
+    ]
+    for ind in indicators:
+        # Pad code to 25 chars to match the column layout of the static section
+        lines.append(f"    {ind['code']:<25}{ind['name']}")
+    return "\n".join(lines) + "\n"
+
+
+def build_glossary(indicators: list[dict] | None = None) -> str:
+    """Compose the glossary prompt fragment.
+
+    indicators=None preserves the original prompt-stuffing behavior: every
+    indicator code is listed in topic-grouped form. Pass a retrieved subset
+    (from IndicatorRetriever.retrieve) to replace that section with the
+    top-k matches for the current question — the production pattern that
+    cuts ambiguity (Q5 maternal-vs-under-5 mortality) by simply not putting
+    distractor indicators in front of the model."""
+    section = (
+        _FULL_INDICATOR_SECTION
+        if indicators is None
+        else _format_retrieved_indicators(indicators)
+    )
+    return _GLOSSARY_PRELUDE + section + _GLOSSARY_TAIL
+
+
+# Backward-compatible constant for callers that haven't been wired through
+# a retriever yet (tests, the smoke path). build_graph(retriever=None) keeps
+# using this string verbatim.
+DOMAIN_GLOSSARY = build_glossary()
+
 
 THINK_PROMPT = """\
 You are a SQL planning assistant working against a SQLite database.
@@ -144,8 +222,17 @@ Schema (from earlier introspection):
 Planning notes from the previous step:
 {planning}
 
-Produce one SQLite-compatible SQL query that answers the user's question.
-Output only the SQL. Use only indicator codes from the glossary.
+You have two tools available:
+  - sql_db_query_checker — (optional, recommended) lints a SQL query against
+                           the schema and SQLite dialect rules. Use it if
+                           you're unsure about a JOIN, a function name, or
+                           a column reference.
+  - sql_db_query         — commits the final SQL to be executed.
+
+Write one SQLite-compatible SQL query that answers the user's question, then
+call sql_db_query with it. Use only indicator codes from the glossary. If a
+checker call rewrites your query, commit the rewritten version. Do not write
+the SQL in your text content — pass it as the `query` argument of sql_db_query.
 """
 
 QUERY_CHECK_TEMPLATE = """\
