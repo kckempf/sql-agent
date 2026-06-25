@@ -84,6 +84,33 @@ def rows_equal(
     )
 
 
+def matches_reference(
+    rows: list[tuple],
+    reference: dict,
+    float_tol: float = DEFAULT_FLOAT_TOL,
+) -> bool:
+    """True if `rows` matches the reference's primary shape OR any shape
+    listed under `accept_also`.
+
+    The primary path is the canonical answer; `accept_also` exists for
+    questions where the model can return a different-but-equivalent row
+    shape (e.g. Q2: "how did X change between Y1 and Y2" — endpoint pairs
+    vs a single delta vs wide endpoint+delta are all defensible). Each
+    alternative may declare its own `compare_mode`; default is to inherit
+    the parent's. Without `accept_also`, this is just `rows_equal` against
+    the primary."""
+    compare_mode = reference["compare_mode"]
+    primary = [tuple(r) for r in reference["reference_rows"]]
+    if rows_equal(rows, primary, compare_mode, float_tol):
+        return True
+    for alt in reference.get("accept_also", []):
+        alt_rows = [tuple(r) for r in alt["rows"]]
+        alt_mode = alt.get("compare_mode", compare_mode)
+        if rows_equal(rows, alt_rows, alt_mode, float_tol):
+            return True
+    return False
+
+
 def load_reference(path: str | Path) -> dict[int, dict]:
     """Read the reference JSON and key it by question id for O(1) lookup."""
     data = json.loads(Path(path).read_text())

@@ -10,6 +10,7 @@ from sql_agent.eval import (
     DEFAULT_FLOAT_TOL,
     execute_sql,
     load_reference,
+    matches_reference,
     normalize_rows,
     rows_equal,
 )
@@ -106,6 +107,55 @@ def test_execute_sql_returns_tuples(tmp_path) -> None:
     rows = execute_sql(db, "SELECT name, v FROM t ORDER BY name")
     assert rows == [("X", 1.0), ("Y", 2.5)]
     assert all(isinstance(r, tuple) for r in rows)
+
+
+def test_matches_reference_matches_primary() -> None:
+    """No accept_also configured → behaves identically to rows_equal against
+    the primary reference rows."""
+    reference = {
+        "reference_rows": [[2000, 9.8041], [2020, 8.3971]],
+        "compare_mode": "set",
+    }
+    assert matches_reference([(2000, 9.8041), (2020, 8.3971)], reference)
+    assert not matches_reference([(2000, 9.8041)], reference)
+
+
+def test_matches_reference_accepts_alternative_shape() -> None:
+    """A model that returned a delta-only row instead of two endpoint rows
+    should grade correct when the reference lists that shape under
+    accept_also. This is the Q2 case."""
+    reference = {
+        "reference_rows": [[2000, 9.8041], [2020, 8.3971]],
+        "compare_mode": "set",
+        "accept_also": [
+            {"rows": [[-1.407]], "rationale": "delta-only"},
+            {"rows": [[9.8041, 8.3971, -1.407]], "rationale": "wide endpoints+delta"},
+        ],
+    }
+    # Primary shape still matches
+    assert matches_reference([(2000, 9.8041), (2020, 8.3971)], reference)
+    # Delta-only alternative
+    assert matches_reference([(-1.407,)], reference)
+    # Wide alternative
+    assert matches_reference([(9.8041, 8.3971, -1.407)], reference)
+    # A wrong answer still fails
+    assert not matches_reference([(2000, 7.0), (2020, 8.0)], reference)
+
+
+def test_matches_reference_alternative_can_override_compare_mode() -> None:
+    """An accept_also shape may declare its own compare_mode if the structure
+    differs from the primary's. Defaults to inheriting the parent mode."""
+    reference = {
+        "reference_rows": [["A", 1], ["B", 2]],
+        "compare_mode": "exact",
+        "accept_also": [
+            {"rows": [["B", 2], ["A", 1]], "compare_mode": "set"},
+        ],
+    }
+    # Primary mode is exact — a reordered match fails the primary
+    assert not rows_equal([("B", 2), ("A", 1)], [("A", 1), ("B", 2)], "exact")
+    # But the alternative declares 'set' so reordered rows match it
+    assert matches_reference([("B", 2), ("A", 1)], reference)
 
 
 def test_real_reference_set_loads_and_normalizes() -> None:

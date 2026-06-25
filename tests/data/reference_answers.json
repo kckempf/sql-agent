@@ -14,7 +14,21 @@
       "question": "How did Japan's CO2 emissions per capita change between 2000 and 2020?",
       "reference_sql": "SELECT o.year, o.value FROM observations o JOIN countries c ON c.id = o.country_id JOIN indicators i ON i.id = o.indicator_id WHERE i.code = 'EN.GHG.CO2.PC.CE.AR5' AND c.name = 'Japan' AND o.year IN (2000, 2020) ORDER BY o.year;",
       "reference_rows": [[2000, 9.8041], [2020, 8.3971]],
-      "compare_mode": "set"
+      "compare_mode": "set",
+      "accept_also": [
+        {
+          "rows": [[-1.407]],
+          "rationale": "Delta-only: 'change between' read as 'compute Δ'. Observed from qwen3-coder; a defensible answer to the question."
+        },
+        {
+          "rows": [[9.8041, 8.3971, -1.407]],
+          "rationale": "Wide endpoints+delta in one row. Same observation, just denormalized."
+        },
+        {
+          "rows": [["Japan", 9.8041, 8.3971, -1.407]],
+          "rationale": "Wide with country label column. Observed when the model JOINs countries even though the filter is c.name='Japan'."
+        }
+      ]
     },
     {
       "id": 3,
