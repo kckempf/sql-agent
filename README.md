@@ -73,6 +73,33 @@ Every node's LLM call is `ChatAnthropic`, which reads `ANTHROPIC_BASE_URL`
 from the environment. Point it at yallmap and the whole graph is traced; point
 it at `api.anthropic.com` and nothing changes about the agent itself.
 
+**Safe execution of model-emitted SQL.** The query node never calls
+`db.run()` directly — it goes through `safe_sql.execute_safely()`, which
+adds three production-shape defenses on top of the LLM:
+
+1. **Read-only connection.** The agent's SQLDatabase is built from
+   `safe_sql.read_only_uri()` (`?mode=ro&uri=true`), so no SQL the model
+   emits can mutate the file. On Postgres / MySQL / a warehouse the
+   equivalent is a SELECT-only role; this layer is the primary defense
+   everywhere.
+2. **sqlglot allowlist.** Before the SQL touches the DB, it's parsed and
+   walked. The query must be exactly one `SELECT` / `UNION` / `INTERSECT` /
+   `EXCEPT` with no DDL/DML *anywhere in the tree* — which catches the
+   Postgres CTE-write smuggling trick (`WITH x AS (DELETE … RETURNING *)
+   SELECT * FROM x`) that a top-level type check would miss. Validation
+   errors come back as a distinct `SQLValidationError`, so the retry loop
+   tells the model "your statement type is forbidden" rather than "your
+   SQL had an error."
+3. **Row cap + statement timeout.** Results are fetched up to
+   `DEFAULT_MAX_ROWS + 1` so truncation is detected and flagged in the
+   answer node's prompt; a `threading.Timer` arms `sqlite3.Connection.interrupt()`
+   to abort runaway queries (the canonical recursive CTE) under
+   `DEFAULT_TIMEOUT_S`.
+
+For SQLite + read-only the allowlist is mostly defense-in-depth, but it
+becomes load-bearing the moment the backend changes. Carrying it from
+day one is cheaper than adding it under fire later.
+
 ## Dataset
 
 Five normalized tables, derived from the bundled `data/wdi_raw.csv.gz`
@@ -293,6 +320,7 @@ src/sql_agent/
   llm.py         ChatAnthropic factory
   prompts.py     System prompts (think / query / answer) + glossary builder
   retrieval.py   IndicatorRetriever — Ollama-embedded catalog + cosine top-k
+  safe_sql.py    Read-only URI + sqlglot allowlist + row cap / statement timeout
   graph.py       StateGraph + node functions
   eval.py        Row-shape comparator (matches_reference / rows_equal)
   cli.py         REPL entry point
@@ -314,9 +342,9 @@ scripts/
 - No memory across questions — each invocation is fresh, which keeps the
   chain-of-thought legible at the cost of follow-up coherence.
 - Retry budget hard-coded at 2 (`graph.MAX_RETRIES`).
-- The agent has no SQL injection concerns *for this demo* (read-only SQLite,
-  not exposed over the network); don't lift this directly onto a production DB
-  without sandboxing the executor.
+- No defenses beyond `safe_sql` against prompt injection via tool results
+  (a column value telling the answer node to ignore instructions). The
+  current threat model assumes the data store contents are trusted.
 
 ## License
 

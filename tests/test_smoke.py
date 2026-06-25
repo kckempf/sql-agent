@@ -15,6 +15,7 @@ from langchain_community.utilities import SQLDatabase
 from sql_agent.data import build_database
 from sql_agent.graph import build_graph
 from sql_agent.llm import build_llm
+from sql_agent.safe_sql import read_only_uri
 
 
 pytestmark = pytest.mark.smoke
@@ -34,7 +35,7 @@ def test_real_question_through_yallmap(tmp_path: Path) -> None:
     os.environ.setdefault("ANTHROPIC_BASE_URL", "http://localhost:3001")
     db_path = tmp_path / "wdi.db"
     build_database(db_path)
-    db = SQLDatabase.from_uri(f"sqlite:///{db_path}")
+    db = SQLDatabase.from_uri(read_only_uri(db_path))
 
     llm, session_id = build_llm(session_id="sql-agent-smoke-test")
     graph = build_graph(llm=llm, db=db)

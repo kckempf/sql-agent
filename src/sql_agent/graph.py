@@ -28,6 +28,7 @@ from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 
+from .safe_sql import SQLValidationError, execute_safely
 from .prompts import (
     ANSWER_PROMPT,
     DOMAIN_GLOSSARY,
@@ -330,12 +331,24 @@ def _query(state: AgentState, llm: BaseChatModel, db: SQLDatabase) -> dict[str, 
         }
 
     try:
-        rows = db.run(sql)
+        result = execute_safely(db, sql)
+        rows = str(result)
         return {
             "sql": sql,
             "rows": rows,
             "error": None,
-            "scratchpad": scratchpad + [f"[result] {str(rows)[:200]}"],
+            "scratchpad": scratchpad + [f"[result] {rows[:200]}"],
+        }
+    except SQLValidationError as exc:
+        # Surface the validation reason distinctly so the retry loop's
+        # think node knows this isn't a SQL bug — it's a forbidden
+        # statement type. Different fix from a column-name typo.
+        msg = f"SQL rejected by safety check: {exc}"
+        return {
+            "sql": sql,
+            "error": msg,
+            "retries": state.get("retries", 0) + 1,
+            "scratchpad": scratchpad + [f"[reject] {msg}"],
         }
     except Exception as exc:
         return {

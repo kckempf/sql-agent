@@ -12,6 +12,7 @@ from .data import build_database
 from .graph import build_graph
 from .llm import build_llm
 from .retrieval import IndicatorRetriever
+from .safe_sql import read_only_uri
 
 
 def _ensure_db() -> tuple[SQLDatabase, Path]:
@@ -19,7 +20,9 @@ def _ensure_db() -> tuple[SQLDatabase, Path]:
     if not db_path.exists():
         print(f"[setup] Building {db_path} from data/wdi_raw.csv.gz…", file=sys.stderr)
         build_database(db_path)
-    return SQLDatabase.from_uri(f"sqlite:///{db_path}"), db_path
+    # Agent connection is read-only — defense in depth on top of the
+    # safe_sql allowlist. Build scripts use a separate write connection.
+    return SQLDatabase.from_uri(read_only_uri(db_path)), db_path
 
 
 def _maybe_build_retriever(db_path: Path) -> IndicatorRetriever | None:

@@ -57,6 +57,7 @@ from sql_agent.eval import (
 from sql_agent.graph import build_graph
 from sql_agent.llm import build_llm
 from sql_agent.retrieval import IndicatorRetriever
+from sql_agent.safe_sql import read_only_uri
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -376,7 +377,8 @@ def main() -> int:
     if not db_path.exists():
         print(f"ERROR: DB not found at {db_path}. Run `python scripts/build_db.py` first.", file=sys.stderr)
         return 1
-    db = SQLDatabase.from_uri(f"sqlite:///{db_path}")
+    # Match prod posture: agent connection is read-only.
+    db = SQLDatabase.from_uri(read_only_uri(db_path))
 
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     # Build (id, question) pairs — ids are 1-indexed and match the reference set.
