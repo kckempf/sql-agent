@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -11,15 +10,18 @@ from langchain_community.utilities import SQLDatabase
 from .data import build_database
 from .graph import build_graph
 from .llm import build_llm
-from .observability import init_telemetry, tracer
+from .observability import get_logger, init_logging, init_telemetry, tracer
 from .retrieval import IndicatorRetriever
 from .safe_sql import read_only_uri
+
+
+log = get_logger(__name__)
 
 
 def _ensure_db() -> tuple[SQLDatabase, Path]:
     db_path = Path(os.getenv("SQL_AGENT_DB", "./data/wdi.db"))
     if not db_path.exists():
-        print(f"[setup] Building {db_path} from data/wdi_raw.csv.gz…", file=sys.stderr)
+        log.info("building_database", extra={"db_path": str(db_path), "source": "data/wdi_raw.csv.gz"})
         build_database(db_path)
     # Agent connection is read-only — defense in depth on top of the
     # safe_sql allowlist. Build scripts use a separate write connection.
@@ -32,15 +34,17 @@ def _maybe_build_retriever(db_path: Path) -> IndicatorRetriever | None:
     Ollama's /api/embed (yallmap doesn't proxy embeddings yet)."""
     if os.getenv("SQL_AGENT_RETRIEVAL", "0") not in ("1", "true", "True"):
         return None
-    print("[setup] Building indicator retrieval index via Ollama…", file=sys.stderr)
+    log.info("building_retriever", extra={"backend": "ollama", "embed_endpoint": "/api/embed"})
     return IndicatorRetriever(db_path=db_path)
 
 
 def main() -> int:
     load_dotenv()
+    # init_logging first so the very first telemetry log line is structured.
     # init_telemetry must run before build_llm so HTTPXClientInstrumentor is
     # in place when the anthropic SDK's httpx client is constructed — a late
     # init wouldn't wrap the already-created client.
+    init_logging()
     init_telemetry()
     db, db_path = _ensure_db()
     retriever = _maybe_build_retriever(db_path)

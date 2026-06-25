@@ -28,7 +28,7 @@ from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 
-from .observability import tracer
+from .observability import get_logger, tracer
 from .safe_sql import SQLValidationError, execute_safely
 from .prompts import (
     ANSWER_PROMPT,
@@ -41,6 +41,9 @@ from .prompts import (
     build_glossary,
 )
 from .retrieval import IndicatorRetriever
+
+
+log = get_logger(__name__)
 
 
 RETRIEVAL_TOP_K = 8
@@ -374,6 +377,10 @@ def _query_body(state: AgentState, llm: BaseChatModel, db: SQLDatabase, span: An
         msg = f"SQL rejected by safety check: {exc}"
         span.set_attribute("agent.query.outcome", "validation_rejected")
         span.set_attribute("agent.error", msg)
+        # Audit-worthy: a model emitted SQL the allowlist rejected. Worth a
+        # log line independent of the span so a hostile-prompt sweep is
+        # easy to grep for after the fact.
+        log.warning("sql_validation_rejected", extra={"sql": sql, "reason": str(exc)})
         return {
             "sql": sql,
             "error": msg,
@@ -383,6 +390,7 @@ def _query_body(state: AgentState, llm: BaseChatModel, db: SQLDatabase, span: An
     except Exception as exc:
         span.set_attribute("agent.query.outcome", "execution_error")
         span.set_attribute("agent.error", str(exc))
+        log.warning("sql_execution_error", extra={"sql": sql, "error": str(exc)})
         return {
             "sql": sql,
             "error": str(exc),

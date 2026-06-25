@@ -261,6 +261,17 @@ server reads it, and the trace tree assembles itself. The whole layer is a
 no-op if the env var is unset, so `pytest` and offline REPL sessions run
 with zero OTel overhead.
 
+**Structured logging.** `init_logging()` configures stdlib logging with a
+JSON formatter and a `TraceContextFilter` — every record is one JSON line on
+stderr, and when a log call fires inside an active span its `trace_id` and
+`span_id` land on the record automatically. That gives a log shipper a
+direct pivot back to the Langfuse trace (and vice versa). `LOG_LEVEL`
+defaults to `INFO`, which covers setup events (`building_database`,
+`building_retriever`), `otel_telemetry_initialized`, and audit-worthy
+failures (`sql_validation_rejected`, `sql_execution_error`). Node-level
+diagnostics aren't logged — that data is already on the agent.* spans, and
+duplicating it would drown the stream.
+
 ### Swap in a local model
 
 yallmap's default router sends model names matching `^ollama/` to a local

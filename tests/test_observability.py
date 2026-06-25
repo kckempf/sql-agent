@@ -1,6 +1,6 @@
-"""Tests for the agent-level OTel tracing module.
+"""Tests for the agent-level OTel tracing + structured logging module.
 
-Two surfaces under test:
+Three surfaces under test:
 
   1. `init_telemetry()` — idempotent one-shot bootstrapping. Must not blow up
      when env vars are unset (the dev/test path); must wire an OTLP exporter
@@ -10,9 +10,17 @@ Two surfaces under test:
   2. `tracer` — a module-level OTel Tracer. Tests don't assert on real exports;
      they use the SDK's InMemorySpanExporter to capture spans inline and inspect
      names + attributes. That keeps the test suite hermetic and fast while still
-     exercising the same Tracer API the production code uses."""
+     exercising the same Tracer API the production code uses.
+
+  3. `init_logging()` + `JsonFormatter` + `TraceContextFilter` — JSON lines to
+     stderr, trace_id/span_id auto-injected from the active span. Tests stream
+     log records through the real formatter and parse the JSON back to assert
+     on field shape, so a future change to the format breaks the test rather
+     than silently breaking downstream log consumers."""
 from __future__ import annotations
 
+import io
+import json
 import logging
 
 import pytest
@@ -90,3 +98,126 @@ def test_tracer_parent_child_relationship(in_memory_spans: InMemorySpanExporter)
             child_parent_id = child.parent.span_id
 
     assert child_parent_id == parent_id
+
+
+# ---------- structured logging ---------------------------------------------
+
+
+@pytest.fixture
+def captured_log_stream(monkeypatch) -> io.StringIO:
+    """Replace the root logger's handlers with a StringIO-backed JSON handler
+    so tests can read back exactly what would be written to stderr in
+    production. Restores the prior handlers at teardown so other tests don't
+    inherit the swap."""
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(obs.JsonFormatter())
+    handler.addFilter(obs.TraceContextFilter())
+
+    root = logging.getLogger()
+    prior_handlers = list(root.handlers)
+    prior_level = root.level
+    root.handlers = [handler]
+    root.setLevel(logging.DEBUG)
+    try:
+        yield stream
+    finally:
+        root.handlers = prior_handlers
+        root.setLevel(prior_level)
+
+
+def _records(stream: io.StringIO) -> list[dict]:
+    """Parse the StringIO of JSON-lines into dicts. Bad lines fail loudly —
+    a non-JSON line is a formatter bug we want to see."""
+    return [json.loads(line) for line in stream.getvalue().splitlines() if line]
+
+
+def test_json_formatter_emits_one_line_per_record(captured_log_stream: io.StringIO) -> None:
+    """Each log call must produce exactly one parseable JSON object. Multi-line
+    output would break log shippers that split on newlines."""
+    log = logging.getLogger("test.shape")
+    log.info("hello world")
+    log.info("second message")
+    recs = _records(captured_log_stream)
+    assert len(recs) == 2
+    assert recs[0]["msg"] == "hello world"
+    assert recs[1]["msg"] == "second message"
+    assert recs[0]["level"] == "INFO"
+    assert recs[0]["logger"] == "test.shape"
+    assert "ts" in recs[0]  # ISO-ish timestamp present
+
+
+def test_json_formatter_includes_extras(captured_log_stream: io.StringIO) -> None:
+    """Fields passed via logger.info(msg, extra={...}) must appear at the top
+    level of the JSON, not nested. That's the structured-log contract — caller
+    decides the keys, the formatter doesn't relocate them."""
+    log = logging.getLogger("test.extras")
+    log.info("query rejected", extra={"sql": "DROP TABLE t", "reason": "ddl"})
+    recs = _records(captured_log_stream)
+    assert recs[0]["sql"] == "DROP TABLE t"
+    assert recs[0]["reason"] == "ddl"
+
+
+def test_trace_context_filter_injects_ids_when_span_active(
+    captured_log_stream: io.StringIO,
+    in_memory_spans: InMemorySpanExporter,
+) -> None:
+    """When a logger.info() fires inside an active span, the JSON line must
+    carry trace_id + span_id from that span. That's what lets a log line be
+    correlated back to a Langfuse trace after the fact."""
+    log = logging.getLogger("test.context")
+    with obs.tracer.start_as_current_span("agent.test") as span:
+        log.info("inside span")
+        ctx = span.get_span_context()
+
+    recs = _records(captured_log_stream)
+    assert recs[0]["trace_id"] == format(ctx.trace_id, "032x")
+    assert recs[0]["span_id"] == format(ctx.span_id, "016x")
+
+
+def test_trace_context_filter_omits_ids_when_no_span(
+    captured_log_stream: io.StringIO,
+) -> None:
+    """Without an active span, trace_id/span_id must NOT appear in the JSON.
+    Emitting zero-valued IDs would create false positives in log queries."""
+    log = logging.getLogger("test.no_context")
+    log.info("no span here")
+    recs = _records(captured_log_stream)
+    assert "trace_id" not in recs[0]
+    assert "span_id" not in recs[0]
+
+
+def test_init_logging_idempotent(monkeypatch) -> None:
+    """Like init_telemetry(), init_logging() may be called more than once —
+    by the CLI at startup and by a library embedder. The second call must
+    not duplicate handlers (which would print each record twice)."""
+    # Reset guard so the cold path runs once
+    monkeypatch.setattr(obs, "_LOGGING_INITIALIZED", False)
+    obs.init_logging()
+    handlers_after_first = len(logging.getLogger().handlers)
+    obs.init_logging()
+    assert len(logging.getLogger().handlers) == handlers_after_first
+
+
+def test_init_logging_respects_log_level_env(monkeypatch) -> None:
+    """LOG_LEVEL=WARNING should set the root logger to WARNING, dropping
+    INFO records on the floor. Production wants this lever."""
+    monkeypatch.setenv("LOG_LEVEL", "WARNING")
+    monkeypatch.setattr(obs, "_LOGGING_INITIALIZED", False)
+    obs.init_logging()
+    assert logging.getLogger().level == logging.WARNING
+
+
+def test_json_formatter_includes_exc_info(captured_log_stream: io.StringIO) -> None:
+    """Exceptions logged via .exception() must serialize the traceback into
+    the JSON under `exc` — otherwise post-mortem debugging from log shippers
+    means going back to the live process, which defeats the point."""
+    log = logging.getLogger("test.exc")
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        log.exception("operation failed")
+    recs = _records(captured_log_stream)
+    assert "exc" in recs[0]
+    assert "ValueError" in recs[0]["exc"]
+    assert "boom" in recs[0]["exc"]
