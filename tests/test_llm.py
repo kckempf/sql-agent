@@ -58,6 +58,10 @@ def test_build_graph_binds_answer_temperature(tmp_path) -> None:
 
     # Sanity check that build_graph still compiles with a fake llm under the
     # per-node binding — guards against accidentally tightening the type of
-    # the answer node's llm beyond what .bind() returns.
-    graph = build_graph(llm=fake_llm, db=db)
+    # the answer node's llm beyond what .bind() returns. Stub retriever is
+    # required by build_graph now; doesn't need to do anything for this test.
+    class _NoopRetriever:
+        def retrieve(self, q: str, k: int = 8) -> list[dict]:
+            return []
+    graph = build_graph(llm=fake_llm, db=db, retriever=_NoopRetriever())
     assert graph is not None

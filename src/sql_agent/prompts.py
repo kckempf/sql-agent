@@ -5,52 +5,17 @@ Design note: we DON'T inline the table schema here. The `think` node introspects
 it via schema tools (sql_db_list_tables, sql_db_schema) — the production pattern
 for SQL agents working against schemas the model hasn't memorized. What we DO
 inline is a *domain glossary* of facts not derivable from `information_schema`:
-the WDI indicator codes, region names, and income-group names. Those would be
-unguessable by pure schema introspection."""
+the top-k indicator codes for the current question (supplied by
+IndicatorRetriever and rendered via `build_glossary`), plus the region and
+income-group name quirks. The full 28-indicator list used to live here as a
+prompt-stuffing fallback — that's been removed; retrieval is the only path,
+because the measured A/B (full glossary 67/33 vs top-k 100/100 on Q5) makes
+the fallback an active loss, not a safety net."""
 
 _GLOSSARY_PRELUDE = """\
 Domain: World Bank World Development Indicators (curated subset, 1960-2023,
 217 countries, 28 indicators). SQLite syntax.
 
-"""
-
-_FULL_INDICATOR_SECTION = """\
-Available indicator codes (use the code, never guess one):
-  Demographics:
-    SP.POP.TOTL              Population, total
-    SP.DYN.LE00.IN           Life expectancy at birth (years)
-    SP.DYN.TFRT.IN           Fertility rate (births per woman)
-    SP.URB.TOTL.IN.ZS        Urban population (% of total)
-    SP.POP.0014.TO.ZS        Population ages 0-14 (% of total)
-    SP.POP.65UP.TO.ZS        Population ages 65+ (% of total)
-  Economy:
-    NY.GDP.PCAP.CD           GDP per capita (current US$)
-    NY.GDP.MKTP.CD           GDP (current US$)
-    NY.GDP.MKTP.KD.ZG        GDP growth (annual %)
-    FP.CPI.TOTL.ZG           Inflation, consumer prices (annual %)
-    SL.UEM.TOTL.ZS           Unemployment (% of labor force, ILO modeled)
-    SI.POV.GINI              Gini index
-    BX.KLT.DINV.WD.GD.ZS     FDI net inflows (% of GDP)
-  Education:
-    SE.ADT.LITR.ZS           Adult literacy rate (% age 15+)
-    SE.XPD.TOTL.GD.ZS        Government education expenditure (% of GDP)
-    SE.SEC.NENR              Secondary school net enrollment (%)
-  Health:
-    SP.DYN.IMRT.IN           Infant mortality (per 1,000 live births)
-    SH.DYN.MORT              Under-5 mortality (per 1,000 live births)
-    SH.STA.MMRT              Maternal mortality (per 100,000 live births)
-    SH.XPD.CHEX.GD.ZS        Current health expenditure (% of GDP)
-    SH.IMM.MEAS              Measles immunization (% children 12-23 mo)
-  Infrastructure:
-    EG.ELC.ACCS.ZS           Access to electricity (% of population)
-    IT.NET.USER.ZS           Internet users (% of population)
-    IT.CEL.SETS.P2           Mobile cellular subscriptions (per 100 people)
-    EG.USE.ELEC.KH.PC        Electric power consumption (kWh per capita)
-  Environment:
-    EN.GHG.CO2.PC.CE.AR5     CO2 emissions per capita (t CO2e/capita, AR5)
-    AG.LND.FRST.ZS           Forest area (% of land area)
-  Governance:
-    MS.MIL.XPND.GD.ZS        Military expenditure (% of GDP)
 """
 
 _GLOSSARY_TAIL = """\
@@ -138,32 +103,26 @@ def _format_retrieved_indicators(indicators: list[dict]) -> str:
         "Available indicator codes (top matches for this question; use the code, never guess one):",
     ]
     for ind in indicators:
-        # Pad code to 25 chars to match the column layout of the static section
+        # Pad code to 25 chars so the layout stays scannable
         lines.append(f"    {ind['code']:<25}{ind['name']}")
     return "\n".join(lines) + "\n"
 
 
-def build_glossary(indicators: list[dict] | None = None) -> str:
-    """Compose the glossary prompt fragment.
+def build_glossary(indicators: list[dict]) -> str:
+    """Compose the glossary prompt fragment for the current question.
 
-    indicators=None preserves the original prompt-stuffing behavior: every
-    indicator code is listed in topic-grouped form. Pass a retrieved subset
-    (from IndicatorRetriever.retrieve) to replace that section with the
-    top-k matches for the current question — the production pattern that
-    cuts ambiguity (Q5 maternal-vs-under-5 mortality) by simply not putting
-    distractor indicators in front of the model."""
-    section = (
-        _FULL_INDICATOR_SECTION
-        if indicators is None
-        else _format_retrieved_indicators(indicators)
-    )
-    return _GLOSSARY_PRELUDE + section + _GLOSSARY_TAIL
-
-
-# Backward-compatible constant for callers that haven't been wired through
-# a retriever yet (tests, the smoke path). build_graph(retriever=None) keeps
-# using this string verbatim.
-DOMAIN_GLOSSARY = build_glossary()
+    `indicators` is the top-k subset returned by IndicatorRetriever.retrieve.
+    Required — the no-retriever path is gone (the full glossary lost the
+    Q5 disambiguation A/B and is no longer worth carrying as a fallback)."""
+    if not indicators:
+        # An empty list means retrieval ran but returned nothing — a real
+        # failure mode the caller should surface (likely an empty catalog
+        # or a broken embedder). Fail loud instead of silently emitting a
+        # glossary the model can't act on.
+        raise ValueError(
+            "build_glossary requires at least one retrieved indicator; got empty list"
+        )
+    return _GLOSSARY_PRELUDE + _format_retrieved_indicators(indicators) + _GLOSSARY_TAIL
 
 
 THINK_PROMPT = """\

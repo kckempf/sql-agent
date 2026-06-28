@@ -53,21 +53,23 @@ What the prompt does *not* contain is the table layout. It contains a
 *domain glossary* (the 28 WDI indicator codes, region names, income-group
 names) — facts that aren't derivable from `information_schema` and would
 be unguessable by pure introspection. This is the production pattern: small,
-stable domain facts inline; schema discovered via tools. See
-`src/sql_agent/prompts.py:DOMAIN_GLOSSARY` and
+stable domain facts inline; schema discovered via tools; indicator codes
+supplied per-question via retrieval (next section). See
+`src/sql_agent/prompts.py:build_glossary` and
 `src/sql_agent/graph.py:_discover_schema`.
 
-**Indicator retrieval (optional, recommended).** At 28 indicators the full
-list fits the prompt — but several indicators are semantically close
-(`SH.DYN.MORT` under-5 mortality vs `SH.STA.MMRT` maternal mortality vs
-`SP.DYN.IMRT.IN` infant mortality), and weaker models pick the wrong one
-when all three are visible. `IndicatorRetriever` (`src/sql_agent/retrieval.py`)
-embeds each indicator's name via Ollama `nomic-embed-text` at startup, then
-returns the top-k matches for the user's question by cosine similarity. The
-glossary's indicator section gets swapped for that subset before any LLM
-call. Embed once, retrieve once per question, reuse across retries — no
-re-embedding inside the graph. This is the canonical "catalog over budget"
-fix and the architecture that scales past prompt-stuffing.
+**Indicator retrieval (required).** Several indicators are semantically
+close (`SH.DYN.MORT` under-5 mortality vs `SH.STA.MMRT` maternal mortality
+vs `SP.DYN.IMRT.IN` infant mortality), and weaker models pick the wrong one
+when all three are visible at once. `IndicatorRetriever`
+(`src/sql_agent/retrieval.py`) embeds each indicator's name via Ollama
+`nomic-embed-text` at startup, then returns the top-k matches for the
+user's question by cosine similarity. The glossary's indicator section is
+populated from that subset on every LLM call. Embed once, retrieve once per
+question, reuse across retries — no re-embedding inside the graph. This is
+the canonical "catalog over budget" fix, and the static-glossary fallback
+was removed once the A/B (below) showed retrieval is strictly better — so
+Ollama with `nomic-embed-text` is now a hard prereq for the REPL.
 
 Every node's LLM call is `ChatAnthropic`, which reads `ANTHROPIC_BASE_URL`
 from the environment. Point it at yallmap and the whole graph is traced; point
@@ -157,8 +159,9 @@ Indicators span seven topics — Demographics, Economy, Education, Health,
 Infrastructure, Environment, Governance. Coverage per indicator is uneven
 (e.g. population has ~17k rows, the Gini index only ~2.4k), which is part
 of why the agent gets routed through a `think` planning step before SQL:
-sparse indicators need year-aware filters. The full list of codes (used
-verbatim by the agent) lives in `src/sql_agent/prompts.py:DOMAIN_GLOSSARY`.
+sparse indicators need year-aware filters. The 28 codes themselves live
+in the `indicators` table and are surfaced to the model per-question via
+`IndicatorRetriever`.
 
 To refresh the bundled CSV from the World Bank API:
 
@@ -169,20 +172,26 @@ python scripts/build_db.py         # rewrites data/wdi.db
 
 ## Quickstart
 
-Prereqs: Python ≥ 3.11, an Anthropic API key, and (optionally) yallmap running
-on `:3001`.
+Prereqs:
+
+- Python ≥ 3.11
+- An Anthropic API key
+- Ollama running on `:11434` with `nomic-embed-text` pulled — the agent
+  embeds the indicator catalog at startup; the old static-glossary fallback
+  was removed
+- Optionally, yallmap running on `:3001` for observability
 
 ```bash
+ollama pull nomic-embed-text           # one-time, ~270 MB
+
 cd ~/Documents/sql-agent
 python -m venv .venv && source .venv/bin/activate
 pip install -e '.[dev]'
 
 cp .env.example .env                   # add ANTHROPIC_API_KEY
 python scripts/build_db.py             # reads data/wdi_raw.csv.gz → data/wdi.db
-pytest                                 # tests pass; smoke test skipped if yallmap down
-python -m sql_agent                    # REPL (full glossary)
-SQL_AGENT_RETRIEVAL=1 python -m sql_agent   # REPL with top-k indicator retrieval
-                                            # (requires Ollama + nomic-embed-text)
+pytest                                 # tests pass; smoke test skipped if yallmap / ollama / API key absent
+python -m sql_agent                    # REPL
 ```
 
 Example session:
@@ -305,7 +314,6 @@ empirical benchmark against multiple candidates:
 ```bash
 python scripts/benchmark_models.py                       # default set
 python scripts/benchmark_models.py --models ollama/qwen3-coder:30b,ollama/devstral:latest
-python scripts/benchmark_models.py --retrieval           # enable IndicatorRetriever
 ```
 
 Per-question latency + success + retry counts print live; full transcripts
@@ -346,24 +354,27 @@ correct against either. The point is to grade semantics, not punish an
 agent for legitimate ambiguity in the question. See
 `tests/data/reference_answers.json` and `sql_agent.eval.matches_reference`.
 
-### A/B: full glossary vs. top-k retrieval
+### Why retrieval is required: the A/B that retired the static glossary
 
+Until retrieval was wired in, the indicator section of the glossary listed
+all 28 codes by topic. That works for Q1–Q4, but Q5 ("under-5 mortality" +
+"electricity access") trips on disambiguation: with all 28 codes visible,
+2 of 3 trials swap `SH.DYN.MORT` (under-5) for `SH.STA.MMRT` (maternal)
+because they're both "Health" and both about mortality. The A/B —
 `qwen3-coder:30b` × 5 questions × 3 trials, identical model and temperature
-(raw transcripts at `full-baseline.json` and `full-retrieval.json` if you
-stash-pop the benchmark output):
+— is what justified removing the fallback path:
 
 | condition                     | Q1     | Q2     | Q3     | Q4     | Q5      | overall      |
 |-------------------------------|--------|--------|--------|--------|---------|--------------|
 | baseline (full 28-indicator glossary) | 100/100 | 100/100 | 100/100 | 100/100 | **67/33**  | 93% / 87%    |
-| `--retrieval` (top-8 by cosine sim)   | 100/100 | 100/100 | 100/100 | 100/100 | **100/100** | **100% / 100%** |
+| top-8 by cosine sim                   | 100/100 | 100/100 | 100/100 | 100/100 | **100/100** | **100% / 100%** |
 
-Q5 ("under-5 mortality" + "electricity access") is the disambiguation case:
-in baseline, 2 of 3 trials swap `SH.DYN.MORT` for `SH.STA.MMRT` (maternal
-mortality). With retrieval, all 3 trials pick the right code — the
-distractor isn't in the prompt anymore. Q1–Q4 don't regress because the
-right indicator is always inside the top-k. Retrieval also trims prompt
-tokens, so the average per-trial latency is slightly lower (14.6 s vs
-15.6 s), not higher.
+With retrieval, all 3 trials pick the right code — the distractor isn't
+in the prompt anymore. Q1–Q4 don't regress because the right indicator is
+always inside the top-k. Retrieval also trims prompt tokens, so the
+average per-trial latency dropped (14.6 s vs 15.6 s), not rose. After
+this, the static glossary became dead code with worse measured behavior
+than the retrieval path, so it's gone.
 
 ## Layout
 
@@ -383,7 +394,7 @@ tests/           pytest; conftest builds a FakeMessagesListChatModel-based
 scripts/
   fetch_wdi.py   Pull curated indicators from the World Bank API → wdi_raw.csv.gz
   build_db.py    Build wdi.db from the bundled CSV (idempotent)
-  benchmark_models.py  Multi-model A/B; --retrieval toggles the catalog retriever
+  benchmark_models.py  Multi-model harness with stability + correctness grading
 ```
 
 ## Limitations

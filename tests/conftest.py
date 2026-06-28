@@ -136,6 +136,34 @@ FAKE_DISCOVERED_SCHEMA = (
 )
 
 
+class _StubRetriever:
+    """A retriever that returns a fixed list — for graph tests that need a
+    retriever-shaped object but don't want to depend on Ollama. Records
+    calls so individual tests can assert on them. The default indicator list
+    covers the codes the seed DB and graph topology tests reference."""
+
+    DEFAULT = [
+        {"code": "SP.DYN.LE00.IN", "name": "Life expectancy at birth (years)", "topic": "Demographics"},
+        {"code": "NY.GDP.PCAP.CD", "name": "GDP per capita (current US$)", "topic": "Economy"},
+        {"code": "SH.DYN.MORT", "name": "Under-5 mortality (per 1,000 live births)", "topic": "Health"},
+    ]
+
+    def __init__(self, indicators: list[dict] | None = None):
+        self._indicators = list(indicators) if indicators is not None else list(self.DEFAULT)
+        self.calls: list[tuple[str, int]] = []
+
+    def retrieve(self, question: str, k: int = 8) -> list[dict]:
+        self.calls.append((question, k))
+        return list(self._indicators)
+
+
+@pytest.fixture
+def fake_retriever() -> _StubRetriever:
+    """The default retriever for graph tests — returns a small stable list
+    of indicator codes covering what the seed DB and topology tests touch."""
+    return _StubRetriever()
+
+
 @pytest.fixture
 def fake_llm_happy_path() -> FakeToolCallingChatModel:
     # Trace: think (plan text) → query (sql_db_query tool_call) → answer (text)

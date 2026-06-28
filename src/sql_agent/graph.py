@@ -32,7 +32,6 @@ from .observability import get_logger, tracer
 from .safe_sql import SQLValidationError, execute_safely
 from .prompts import (
     ANSWER_PROMPT,
-    DOMAIN_GLOSSARY,
     QUERY_CHECK_TEMPLATE,
     QUERY_PROMPT,
     THINK_PLAIN_PROMPT,
@@ -92,15 +91,22 @@ class AgentState(TypedDict, total=False):
 
 
 def _glossary_from_state(state: "AgentState") -> str:
-    """Pick the right glossary form for the current state.
+    """Render the glossary for the current state's retrieved indicators.
 
-    When retrieved_indicators is populated, render only those in the
-    indicator-list section (the retrieval path). When it's None, use the
-    full DOMAIN_GLOSSARY — the test path and the no-retriever fallback.
-    Computing this in one place keeps the four call sites consistent."""
+    `retrieved_indicators` is set on the first think pass and reused across
+    retries. It MUST be populated by the time any caller asks for the
+    glossary — _think runs first in the graph and is responsible for that.
+    Centralizing the read here keeps the four call sites consistent."""
     retrieved = state.get("retrieved_indicators")
-    if retrieved is None:
-        return DOMAIN_GLOSSARY
+    if not retrieved:
+        # Programmer error: the graph wasn't built with a retriever, or
+        # _think didn't populate state before a downstream node ran. Either
+        # way the glossary can't be rendered — fail loud rather than
+        # silently emit a degraded prompt.
+        raise ValueError(
+            "_glossary_from_state requires retrieved_indicators on state; "
+            "build_graph must be called with a retriever"
+        )
     return build_glossary(retrieved)
 
 
@@ -195,7 +201,7 @@ def _think(
     state: AgentState,
     llm: BaseChatModel,
     db: SQLDatabase,
-    retriever: IndicatorRetriever | None,
+    retriever: IndicatorRetriever,
 ) -> dict[str, Any]:
     # Span attributes are set after the work so we can record whether this
     # pass took the discover / replan / plan branch — useful for telling
@@ -208,11 +214,9 @@ def _think(
         # Subsequent retries reuse it from state — no point re-embedding the
         # same question multiple times across retries.
         retrieved = state.get("retrieved_indicators")
-        if retrieved is None and retriever is not None:
+        if retrieved is None:
             retrieved = retriever.retrieve(state["question"], k=RETRIEVAL_TOP_K)
             span.set_attribute("agent.retrieval.k", len(retrieved))
-        # Build the prompt slice with whatever we have (may still be None →
-        # _glossary_from_state falls back to DOMAIN_GLOSSARY).
         effective_state = {**state, "retrieved_indicators": retrieved}
         glossary = _glossary_from_state(effective_state)
 
@@ -438,7 +442,7 @@ def _should_retry(state: AgentState) -> str:
 def build_graph(
     llm: BaseChatModel,
     db: SQLDatabase,
-    retriever: IndicatorRetriever | None = None,
+    retriever: IndicatorRetriever,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Return a compiled langgraph runnable.
 
@@ -446,11 +450,9 @@ def build_graph(
     default to None / [] / 0 inside the nodes. Pre-seeding `discovered_schema`
     in the input state skips the introspection loop (useful for tests).
 
-    `retriever=None` keeps the original prompt-stuffing behavior: every node
-    sees the full 28-indicator glossary. Pass an IndicatorRetriever to switch
-    to the production pattern — top-k semantic matches injected into the
-    glossary instead of the full list. The retrieval happens once at first
-    think() and is cached in state for all subsequent nodes / retries."""
+    `retriever` is required. Retrieval runs once on the first think pass and
+    the result is cached in state for every subsequent node / retry — no
+    re-embedding per pass. Tests use a stub retriever from conftest."""
     # Bind a per-node temperature only on the answer node — see
     # ANSWER_TEMPERATURE comment above. `.bind()` returns a RunnableBinding
     # that forwards the kwarg on every .invoke(); think/query/checker keep

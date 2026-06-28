@@ -28,12 +28,12 @@ def _ensure_db() -> tuple[SQLDatabase, Path]:
     return SQLDatabase.from_uri(read_only_uri(db_path)), db_path
 
 
-def _maybe_build_retriever(db_path: Path) -> IndicatorRetriever | None:
-    """Build an IndicatorRetriever if SQL_AGENT_RETRIEVAL=1. Off by default so
-    the REPL still runs with no Ollama dependency. When on, embeddings go to
-    Ollama's /api/embed (yallmap doesn't proxy embeddings yet)."""
-    if os.getenv("SQL_AGENT_RETRIEVAL", "0") not in ("1", "true", "True"):
-        return None
+def _build_retriever(db_path: Path) -> IndicatorRetriever:
+    """Build the IndicatorRetriever. Embeds the indicator catalog via Ollama
+    at startup (yallmap doesn't proxy embeddings yet — see yallmap#16). The
+    static glossary fallback used to live here as an opt-out; it was removed
+    once the A/B showed retrieval is strictly better on the Q5
+    disambiguation case, so Ollama is now a hard prereq for the REPL."""
     log.info("building_retriever", extra={"backend": "ollama", "embed_endpoint": "/api/embed"})
     return IndicatorRetriever(db_path=db_path)
 
@@ -47,7 +47,7 @@ def main() -> int:
     init_logging()
     init_telemetry()
     db, db_path = _ensure_db()
-    retriever = _maybe_build_retriever(db_path)
+    retriever = _build_retriever(db_path)
     llm, session_id = build_llm()
     graph = build_graph(llm=llm, db=db, retriever=retriever)
 

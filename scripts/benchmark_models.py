@@ -28,7 +28,9 @@ Usage:
   python scripts/benchmark_models.py --no-reference        # skip correctness, stability only
 
 The script expects yallmap to be running on localhost:3001 and Ollama to have
-the listed models pulled. Each model is exercised through the same graph so
+both the listed chat models AND `nomic-embed-text` pulled — the IndicatorRetriever
+is always on (the no-retriever path was removed once the A/B showed retrieval
+is strictly better). Each model is exercised through the same graph so
 results are directly comparable.
 """
 from __future__ import annotations
@@ -103,7 +105,7 @@ def run_one_trial(
     db: SQLDatabase,
     db_path: Path,
     recursion_limit: int,
-    retriever: IndicatorRetriever | None,
+    retriever: IndicatorRetriever,
 ) -> dict:
     """One agent invocation. Captures the final SQL, then re-executes it via
     sqlite3 to recover raw tuple rows for downstream comparison (db.run()
@@ -212,7 +214,7 @@ def benchmark(
     recursion_limit: int,
     trials: int,
     reference: dict[int, dict] | None,
-    retriever: IndicatorRetriever | None,
+    retriever: IndicatorRetriever,
 ) -> dict[str, list[dict]]:
     """Run every (model, question, trial). Print live progress per trial and
     summary per cell."""
@@ -355,12 +357,6 @@ def parse_args() -> argparse.Namespace:
         default=25,
         help="LangGraph recursion limit per invoke (default 25).",
     )
-    p.add_argument(
-        "--retrieval",
-        action="store_true",
-        help="Wire IndicatorRetriever (top-k indicators via Ollama embeddings) "
-             "into every trial. Off by default to preserve the baseline.",
-    )
     return p.parse_args()
 
 
@@ -397,16 +393,13 @@ def main() -> int:
             return 1
         reference = load_reference(ref_path)
 
-    retriever: IndicatorRetriever | None = None
-    if args.retrieval:
-        print("Building IndicatorRetriever (embedding indicator catalog via Ollama)…")
-        retriever = IndicatorRetriever(db_path=db_path)
+    print("Building IndicatorRetriever (embedding indicator catalog via Ollama)…")
+    retriever = IndicatorRetriever(db_path=db_path)
 
     print(f"Models:    {len(models)}")
     print(f"Questions: {len(questions)} × {args.trials} trials = {len(questions) * args.trials} per model")
     print(f"DB:        {db_path}")
     print(f"Reference: {args.reference if reference else '(none — correctness disabled)'}")
-    print(f"Retrieval: {'on (top-k indicator catalog)' if retriever else 'off (full glossary)'}")
     print(f"Output:    {args.output}")
 
     results = benchmark(

@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 import sql_agent.graph as graph_mod
 import sql_agent.observability as obs
 from sql_agent.graph import build_graph
-from conftest import FAKE_DISCOVERED_SCHEMA, FakeToolCallingChatModel
+from conftest import FAKE_DISCOVERED_SCHEMA, FakeToolCallingChatModel, _StubRetriever
 
 
 def _db(built_db: Path) -> SQLDatabase:
@@ -24,8 +24,12 @@ def _invoke(graph, question: str) -> dict:
     return graph.invoke({"question": question, "discovered_schema": FAKE_DISCOVERED_SCHEMA})
 
 
-def test_happy_path_produces_answer(built_db: Path, fake_llm_happy_path: FakeToolCallingChatModel) -> None:
-    graph = build_graph(llm=fake_llm_happy_path, db=_db(built_db))
+def test_happy_path_produces_answer(
+    built_db: Path,
+    fake_llm_happy_path: FakeToolCallingChatModel,
+    fake_retriever: _StubRetriever,
+) -> None:
+    graph = build_graph(llm=fake_llm_happy_path, db=_db(built_db), retriever=fake_retriever)
     final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
     assert final["answer"]
@@ -36,8 +40,12 @@ def test_happy_path_produces_answer(built_db: Path, fake_llm_happy_path: FakeToo
     assert final["retries"] == 0
 
 
-def test_retry_path_recovers_after_bad_sql(built_db: Path, fake_llm_retry_then_succeed: FakeToolCallingChatModel) -> None:
-    graph = build_graph(llm=fake_llm_retry_then_succeed, db=_db(built_db))
+def test_retry_path_recovers_after_bad_sql(
+    built_db: Path,
+    fake_llm_retry_then_succeed: FakeToolCallingChatModel,
+    fake_retriever: _StubRetriever,
+) -> None:
+    graph = build_graph(llm=fake_llm_retry_then_succeed, db=_db(built_db), retriever=fake_retriever)
     final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
     assert final["answer"]
@@ -47,27 +55,17 @@ def test_retry_path_recovers_after_bad_sql(built_db: Path, fake_llm_retry_then_s
     assert any("error" in line.lower() or "bogus" in line.lower() for line in final["scratchpad"])
 
 
-def test_retry_budget_terminates(built_db: Path, fake_llm_always_fails: FakeToolCallingChatModel) -> None:
-    graph = build_graph(llm=fake_llm_always_fails, db=_db(built_db))
+def test_retry_budget_terminates(
+    built_db: Path,
+    fake_llm_always_fails: FakeToolCallingChatModel,
+    fake_retriever: _StubRetriever,
+) -> None:
+    graph = build_graph(llm=fake_llm_always_fails, db=_db(built_db), retriever=fake_retriever)
     final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
     assert final["retries"] == 2
     assert final["answer"]
     assert final["error"] is not None
-
-
-class _StubRetriever:
-    """Records `retrieve()` calls and returns a fixed list — lets the test
-    confirm the graph calls the retriever once with the user's question and
-    threads the result into both state and the LLM prompt."""
-
-    def __init__(self, indicators: list[dict]):
-        self._indicators = indicators
-        self.calls: list[tuple[str, int]] = []
-
-    def retrieve(self, question: str, k: int = 8) -> list[dict]:
-        self.calls.append((question, k))
-        return list(self._indicators)
 
 
 def test_retriever_threads_topk_into_state(
@@ -95,11 +93,10 @@ def test_retriever_threads_topk_into_state(
     assert final["retrieved_indicators"] == retrieved
 
 
-def test_retriever_swaps_glossary_section() -> None:
-    """The graph's `_glossary_from_state` helper is the integration seam between
-    retrieval and prompts: when retrieved_indicators is populated, prompts must
-    render only those, not the full 28-indicator glossary. This is the
-    distractor-suppression behavior that motivates the retriever."""
+def test_glossary_renders_only_retrieved_indicators() -> None:
+    """`_glossary_from_state` is the integration seam between retrieval and
+    prompts. Only the retrieved subset appears in the rendered glossary —
+    distractor suppression is the whole motivation for the retriever."""
     from sql_agent.graph import _glossary_from_state
 
     retrieved = [
@@ -108,13 +105,21 @@ def test_retriever_swaps_glossary_section() -> None:
     glossary = _glossary_from_state({"retrieved_indicators": retrieved})
 
     assert "SP.DYN.LE00.IN" in glossary
-    # SH.STA.MMRT is in the full glossary but not our retrieved subset.
+    # SH.STA.MMRT is a distractor that used to live in the now-removed
+    # full glossary — must NOT leak into the retrieved render.
     assert "SH.STA.MMRT" not in glossary
 
-    # Sanity-check the fallback path: no retrieved → full glossary.
-    full = _glossary_from_state({"retrieved_indicators": None})
-    assert "SH.STA.MMRT" in full
-    assert "SP.DYN.LE00.IN" in full
+
+def test_glossary_raises_when_no_indicators_retrieved() -> None:
+    """The static-fallback path was removed; missing retrieved_indicators is
+    now a programmer error (graph misconfigured or retriever returned []),
+    not a degraded mode to silently absorb. Verify the loud failure."""
+    from sql_agent.graph import _glossary_from_state
+
+    with pytest.raises(ValueError, match="retrieved_indicators"):
+        _glossary_from_state({"retrieved_indicators": None})
+    with pytest.raises(ValueError, match="retrieved_indicators"):
+        _glossary_from_state({"retrieved_indicators": []})
 
 
 class _RecordingLLM:
@@ -185,11 +190,12 @@ def test_graph_emits_spans_per_node(
     built_db: Path,
     fake_llm_happy_path: FakeToolCallingChatModel,
     captured_spans: InMemorySpanExporter,
+    fake_retriever: _StubRetriever,
 ) -> None:
     """A successful invoke must produce one span per node plus whatever spans
     the call site adds. We inspect names + outcome attributes to make sure
     Langfuse will show a clean parent → think/query/answer tree."""
-    graph = build_graph(llm=fake_llm_happy_path, db=_db(built_db))
+    graph = build_graph(llm=fake_llm_happy_path, db=_db(built_db), retriever=fake_retriever)
     _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
     spans = captured_spans.get_finished_spans()
@@ -210,12 +216,13 @@ def test_graph_retry_path_records_two_query_spans(
     built_db: Path,
     fake_llm_retry_then_succeed: FakeToolCallingChatModel,
     captured_spans: InMemorySpanExporter,
+    fake_retriever: _StubRetriever,
 ) -> None:
     """When the first SQL attempt fails and the graph retries, we should see
     two agent.query spans — the first marked with an error outcome, the second
     marked ok. The think node also fires twice. Trace shape directly mirrors
     the retry-loop topology."""
-    graph = build_graph(llm=fake_llm_retry_then_succeed, db=_db(built_db))
+    graph = build_graph(llm=fake_llm_retry_then_succeed, db=_db(built_db), retriever=fake_retriever)
     _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
     spans = captured_spans.get_finished_spans()
@@ -236,7 +243,10 @@ def test_graph_retry_path_records_two_query_spans(
     assert "replan" in branches
 
 
-def test_prose_only_query_response_routes_to_retry(built_db: Path) -> None:
+def test_prose_only_query_response_routes_to_retry(
+    built_db: Path,
+    fake_retriever: _StubRetriever,
+) -> None:
     """When the model emits plain text instead of a sql_db_query tool_call,
     _query must NOT try to execute the prose as SQL (that was the qwen
     prose-leak bug). It should treat it as a soft failure that triggers the
@@ -253,7 +263,7 @@ def test_prose_only_query_response_routes_to_retry(built_db: Path) -> None:
             AIMessage(content="I was unable to produce a usable query."),
         ]
     )
-    graph = build_graph(llm=llm, db=_db(built_db))
+    graph = build_graph(llm=llm, db=_db(built_db), retriever=fake_retriever)
     final = _invoke(graph, "Which country had the highest life expectancy in 2020?")
 
     assert final["retries"] == 2
