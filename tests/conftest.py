@@ -198,6 +198,71 @@ def fake_llm_retry_then_succeed() -> FakeToolCallingChatModel:
     )
 
 
+# SQL that's valid + executes against the seed DB but returns zero rows —
+# the seed has Japan / Korea / Norway, no USA. Models the "I picked the
+# wrong indicator/filter" case the empty-rows retry is designed to catch.
+EMPTY_RESULT_SQL = "SELECT name FROM countries WHERE iso3 = 'USA';"
+
+
+# A read-only SELECT the model can issue as a probe — verifies the country
+# exists and finds its iso3. Returns rows; should NOT be treated as the
+# commit (the answer node never sees this).
+PROBE_SQL = "SELECT name, iso3 FROM countries WHERE name LIKE '%Japan%';"
+
+
+def _probe_tool_call(sql: str, call_id: str = "probe_1") -> AIMessage:
+    """Helper: an AIMessage whose only tool_call is sql_db_probe(query=<sql>)."""
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "sql_db_probe",
+                "args": {"query": sql},
+                "id": call_id,
+                "type": "tool_call",
+            }
+        ],
+    )
+
+
+@pytest.fixture
+def fake_llm_probe_then_commit() -> FakeToolCallingChatModel:
+    # Trace: think → query node turn 1 (probe to verify Japan exists) →
+    #        query node turn 2 (commit analytical SQL) → answer.
+    # The probe result returns as a ToolMessage; the model "uses" it on the
+    # next turn (in this fake, it just emits the commit). Verifies the
+    # multi-query loop: probes are bounded scratch, commits route to answer.
+    return FakeToolCallingChatModel(
+        responses=[
+            AIMessage(content="Plan: verify Japan is in the DB, then query life expectancy."),
+            _probe_tool_call(PROBE_SQL),
+            _query_tool_call(HAPPY_PATH_SQL),
+            AIMessage(content="Japan had the highest life expectancy in 2020."),
+        ]
+    )
+
+
+@pytest.fixture
+def fake_llm_empty_then_succeed() -> FakeToolCallingChatModel:
+    # Trace: think_1 → query_1 (valid SQL, zero rows) → empty triggers retry →
+    #        think_2 → query_2 (good SQL via tool_call) → answer.
+    # Distinguishes from fake_llm_retry_then_succeed: the first query doesn't
+    # error — it just returns []. That's the path the no-data-for-this-indicator
+    # case hits in production.
+    return FakeToolCallingChatModel(
+        responses=[
+            AIMessage(content="Plan: look up the USA in countries."),
+            _query_tool_call(EMPTY_RESULT_SQL),
+            AIMessage(content=(
+                "Reconsider: USA not in this dataset slice; "
+                "answer with life expectancy across what's there."
+            )),
+            _query_tool_call(HAPPY_PATH_SQL),
+            AIMessage(content="Japan had the highest life expectancy in 2020."),
+        ]
+    )
+
+
 @pytest.fixture
 def fake_llm_always_fails() -> FakeToolCallingChatModel:
     # Trace: think_1 → query_1 (tool_call) → fails → think_2 → query_2 (tool_call) →

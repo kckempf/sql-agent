@@ -8,9 +8,7 @@ agent behavior *observable*: per-question token counts, per-node latency,
 per-call cost, and the full graph trace land in Langfuse with no
 instrumentation code in this project.
 
-Modelled on the resume bullet "Presented a POC for an AI-powered SQL query tool
-that uses plain language to query a data store, using python, langchain/langgraph,
-and chain-of-thought pattern." This is that POC, rebuilt against a curated
+This is a POC built against a curated
 slice of the World Bank's [World Development
 Indicators](https://datatopics.worldbank.org/world-development-indicators/) —
 28 socio-economic indicators × 217 countries × 1960–2023.
@@ -19,23 +17,27 @@ Indicators](https://datatopics.worldbank.org/world-development-indicators/) —
 
 ```text
         ┌─────────┐
-START ──► think   │   LLM introspects the schema (sql_db_list_tables,
-        │         │   sql_db_schema), then plans which indicators, joins,
-        │         │   and filters to use. Plan goes to scratchpad.
+START ──► think   │   Schema introspection (sql_db_list_tables / sql_db_schema)
+        │         │   + planning. Reasoning accumulates in a scratchpad.
         └────┬────┘
              ▼
         ┌─────────┐
-        │ query   │   LLM crafts SQL using the discovered schema + plan;
-        │         │   SQLDatabase.run() executes it.
+        │ query   │   Bounded tool-call sub-loop:
+        │         │     probe (≤MAX_PROBES) → check (optional) → commit
+        │         │   Probes verify data shape via read-only SELECTs;
+        │         │   commit (sql_db_query) is what reaches the answer node.
         └────┬────┘
              │
-   ┌─────────┴─────────┐
-   ▼ (error, retries<2) ▼ (ok)
- (back to think)    ┌─────────┐
-   re-plan with     │ answer  │   LLM turns rows into natural-language reply.
-   error context    └────┬────┘
-                         ▼
-                        END
+   ┌─────────┴────────────┐
+   ▼ (error / empty rows,  ▼ (rows returned)
+     retries<2)
+ (back to think with      ┌─────────┐
+  failure context;        │ answer  │   NL reply. Only cites values
+  hint points at          │         │   present in <query_result>;
+  sql_db_probe)           │         │   no fabricated absolutes.
+                          └────┬────┘
+                               ▼
+                              END
 ```
 
 Chain-of-thought is *structural*, not just a prompt: the `think` node always
@@ -47,18 +49,48 @@ graph state, so retries don't re-introspect.
 
 On SQL errors the graph routes back to `think`, where the model gets the
 failure context and re-plans against the cached schema — bounded at 2
-retries.
+retries. Empty-result queries trigger the same edge (a valid SQL that
+returns zero rows is usually the "I picked an indicator the country
+doesn't report" failure — literacy for the US is the canonical case),
+and the retry hint explicitly points the model at `sql_db_probe` to
+verify data shape before re-committing. After the refactor, retry and
+probe reinforce each other rather than duplicating work: probes prevent
+the empty-rows case; the retry teaches the model to probe on the next
+pass when it didn't.
+
+Inside the `query` node, the model has three tools:
+
+- `sql_db_probe` — pre-commit data-shape verification. Read-only SELECTs
+  return rows as tool messages the model reads on its next turn (does
+  Puerto Rico have observations for `SE.ADT.LITR.ZS`? what years are
+  populated?). Goes through the same `safe_sql.execute_safely` pipeline
+  as the commit (read-only URI + sqlglot allowlist + caps + cell
+  sanitization), just with a tighter row cap (`PROBE_MAX_ROWS = 50`).
+  Capped at `MAX_PROBES = 5` per turn; further probes are refused with a
+  *"commit your best understanding now"* tool message so the model
+  doesn't burn its budget on research-without-end.
+- `sql_db_query_checker` — schema-aware LLM linter. Optional; catches
+  dialect issues and column-name hallucinations before commit.
+- `sql_db_query` — the analytical commit. Whatever the model passes here
+  executes and goes to the answer node. There is no second SQL after
+  this; that's enforced by the prompt and by the loop only honoring the
+  first commit it sees.
+
+The prompt explicitly tells the model the workflow (*probe → check →
+commit*) and the budget shape (*"after 2–3 probes you should have
+enough to commit"*), so it self-regulates rather than relying on the
+hard cap.
 
 What the prompt does *not* contain is the table layout. It contains a
-*domain glossary* (the 28 WDI indicator codes, region names, income-group
+*domain glossary* (region names, income-group
 names) — facts that aren't derivable from `information_schema` and would
-be unguessable by pure introspection. This is the production pattern: small,
-stable domain facts inline; schema discovered via tools; indicator codes
+be unguessable by pure introspection. Small,
+stable domain facts are inline, schema is discovered via tools, and indicator codes
 supplied per-question via retrieval (next section). See
 `src/sql_agent/prompts.py:build_glossary` and
 `src/sql_agent/graph.py:_discover_schema`.
 
-**Indicator retrieval (required).** Several indicators are semantically
+**Indicator retrieval.** Several indicators are semantically
 close (`SH.DYN.MORT` under-5 mortality vs `SH.STA.MMRT` maternal mortality
 vs `SP.DYN.IMRT.IN` infant mortality), and weaker models pick the wrong one
 when all three are visible at once. `IndicatorRetriever`
@@ -66,10 +98,8 @@ when all three are visible at once. `IndicatorRetriever`
 `nomic-embed-text` at startup, then returns the top-k matches for the
 user's question by cosine similarity. The glossary's indicator section is
 populated from that subset on every LLM call. Embed once, retrieve once per
-question, reuse across retries — no re-embedding inside the graph. This is
-the canonical "catalog over budget" fix, and the static-glossary fallback
-was removed once the A/B (below) showed retrieval is strictly better — so
-Ollama with `nomic-embed-text` is now a hard prereq for the REPL.
+question, reuse across retries — no re-embedding inside the graph.
+Ollama with `nomic-embed-text` is a hard prereq for the REPL.
 
 Every node's LLM call is `ChatAnthropic`, which reads `ANTHROPIC_BASE_URL`
 from the environment. Point it at yallmap and the whole graph is traced; point
@@ -99,8 +129,7 @@ adds three production-shape defenses on top of the LLM:
    `DEFAULT_TIMEOUT_S`.
 
 For SQLite + read-only the allowlist is mostly defense-in-depth, but it
-becomes load-bearing the moment the backend changes. Carrying it from
-day one is cheaper than adding it under fire later.
+is more critical for remote databases.
 
 **Prompt injection via row values.** Once an LLM consumes query results,
 every database cell is untrusted text in its context window — an attacker
@@ -122,13 +151,12 @@ Two cheap, complementary defenses ship with `safe_sql`:
    payload that looks like normal English text still survives — but it
    gives the model a structural cue and makes the threat model legible.
 
-Deferred: a third layer would constrain the answer node to a typed
-structured output (e.g. `Answer(text: str, citations: list[int])`) so a
-smuggled instruction can't change the response shape, only its content.
-This isn't shipped today because the answer node makes no tool calls and
-the surface area is small, but it's the next thing to add when the answer
-node grows tools (charts, follow-up queries) — at that point an unbounded
-text output becomes a real lever for injection.
+**No-fabrication guard on the answer node** (also in `ANSWER_PROMPT`,
+distinct from the injection rule but sharing the same `<query_result>`
+boundary). The answer node is forbidden from citing values that aren't
+inside the delimited result block — no inferring endpoints from a delta,
+no filling in absolutes from prior knowledge to make a number more
+legible.
 
 ## Dataset
 
@@ -196,7 +224,7 @@ python -m sql_agent                    # REPL
 
 Example session:
 
-```
+```bash
 > Which country had the highest life expectancy in 2020?
 [think] Need to JOIN observations + indicators on SP.DYN.LE00.IN for
         year=2020, sort by value DESC, take top 1.
@@ -234,7 +262,13 @@ With `ANTHROPIC_BASE_URL=http://localhost:3001`, every node call becomes a
 an OTel span per request with `gen_ai.request.model`, `gen_ai.usage.input_tokens`,
 `gen_ai.usage.output_tokens`, `gen_ai.usage.cost_usd`, and latency.
 
-The payoff: a single Langfuse trace per question with one span per LLM call —
+yallmap also acts as an OTLP proxy for this agent's own spans (see
+"Agent-level spans" below): point `OTEL_EXPORTER_OTLP_ENDPOINT` at
+`http://localhost:3001/otel` and yallmap forwards those batches to Langfuse
+with its own credentials injected. Langfuse keys live in yallmap's `.env`
+only; this project's `.env` never holds them.
+
+This provides a single Langfuse trace per question with one span per LLM call —
 typically schema-discovery turn(s) inside `think`, the planning turn, the
 `query` SQL generation, an `sql_db_query_checker` lint pass, and the `answer`
 turn. Each carries `gen_ai.request.model`, token counts, cost, and latency,
@@ -256,10 +290,12 @@ input/output panels show the actual messages the model saw and produced
 `CAPTURE_LLM_CONTENT=false` in `.env` for sensitive runs to opt out without
 touching the gateway config.
 
-**Agent-level spans.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` (plus the matching
-`OTEL_EXPORTER_OTLP_HEADERS` for Langfuse auth — see `.env.example`) and the
-agent itself emits one parent span per question (`agent.ask`) with per-node
-children (`agent.think`, `agent.query`, `agent.answer`). The think/query
+**Agent-level spans.** Point `OTEL_EXPORTER_OTLP_ENDPOINT` at yallmap's
+`/otel` path (`http://localhost:3001/otel`) — yallmap forwards to Langfuse
+with its own credentials injected, so this agent doesn't hold Langfuse
+keys. Once set, the agent itself emits one parent span per question
+(`agent.ask`) with per-node children (`agent.think`, `agent.query`,
+`agent.answer`). The think/query
 spans carry the branch taken and the outcome (`agent.think.branch =
 discover|plan|replan`, `agent.query.outcome = ok|execution_error|
 validation_rejected|no_tool_call|tool_budget_exhausted`); the query span
@@ -273,13 +309,13 @@ with zero OTel overhead.
 **Structured logging.** `init_logging()` configures stdlib logging with a
 JSON formatter and a `TraceContextFilter` — every record is one JSON line on
 stderr, and when a log call fires inside an active span its `trace_id` and
-`span_id` land on the record automatically. That gives a log shipper a
-direct pivot back to the Langfuse trace (and vice versa). `LOG_LEVEL`
+`span_id` are recorded automatically. That gives a log shipper a
+direct reference to the Langfuse trace (and vice versa). `LOG_LEVEL`
 defaults to `INFO`, which covers setup events (`building_database`,
 `building_retriever`), `otel_telemetry_initialized`, and audit-worthy
 failures (`sql_validation_rejected`, `sql_execution_error`). Node-level
 diagnostics aren't logged — that data is already on the agent.* spans, and
-duplicating it would drown the stream.
+duplicating it is unnecessary.
 
 ### Swap in a local model
 
@@ -299,16 +335,15 @@ Then on the Ollama side, once:
 ollama pull qwen3-coder:30b
 ```
 
-`ChatAnthropic` keeps speaking Anthropic; yallmap routes the request to
+`ChatAnthropic` still uses Anthropic-native calls, yallmap routes the request to
 `localhost:11434`, translates the SSE stream back to Anthropic shape, and
 emits a span with `gen_ai.system=ollama`. The Langfuse trace structure
-(same think → query → check → answer span layout) stays identical, which
-makes it a fair side-by-side: same agent, same observability, different
-engine.
+(same think → query → check → answer span layout) stays identical so you can use the same
+agent with a different engine.
 
-**Recommended local models** (and which to avoid) live in
+**Recommended local models** (and which to avoid) are listed in
 [`docs/MODELS.md`](docs/MODELS.md), along with the capability bar each
-must hit. Short version: the default is `qwen3-coder:30b`. To run the
+must hit. The default is `qwen3-coder:30b`. To run the
 empirical benchmark against multiple candidates:
 
 ```bash
@@ -317,14 +352,14 @@ python scripts/benchmark_models.py --models ollama/qwen3-coder:30b,ollama/devstr
 ```
 
 Per-question latency + success + retry counts print live; full transcripts
-land in `benchmark-results.json` for hand-grading.
+are recorded in `benchmark-results.json` for hand-grading.
 
 ### Stability and correctness (multi-trial grading)
 
 By default the harness runs each (model, question) cell **3 trials** and
 grades two ways:
 
-- **Stability** — how often the trials land on the same normalized rows
+- **Stability** — how often the trials reference the same normalized rows
   as each other. Tells you whether `temperature=0` is actually giving you
   reproducible behavior on this prompt. A confident, deterministic agent
   scores 100%; a flaky one drifts.
@@ -353,28 +388,6 @@ shape and a two-endpoints-plus-delta shape, and the grader counts a trial
 correct against either. The point is to grade semantics, not punish an
 agent for legitimate ambiguity in the question. See
 `tests/data/reference_answers.json` and `sql_agent.eval.matches_reference`.
-
-### Why retrieval is required: the A/B that retired the static glossary
-
-Until retrieval was wired in, the indicator section of the glossary listed
-all 28 codes by topic. That works for Q1–Q4, but Q5 ("under-5 mortality" +
-"electricity access") trips on disambiguation: with all 28 codes visible,
-2 of 3 trials swap `SH.DYN.MORT` (under-5) for `SH.STA.MMRT` (maternal)
-because they're both "Health" and both about mortality. The A/B —
-`qwen3-coder:30b` × 5 questions × 3 trials, identical model and temperature
-— is what justified removing the fallback path:
-
-| condition                     | Q1     | Q2     | Q3     | Q4     | Q5      | overall      |
-|-------------------------------|--------|--------|--------|--------|---------|--------------|
-| baseline (full 28-indicator glossary) | 100/100 | 100/100 | 100/100 | 100/100 | **67/33**  | 93% / 87%    |
-| top-8 by cosine sim                   | 100/100 | 100/100 | 100/100 | 100/100 | **100/100** | **100% / 100%** |
-
-With retrieval, all 3 trials pick the right code — the distractor isn't
-in the prompt anymore. Q1–Q4 don't regress because the right indicator is
-always inside the top-k. Retrieval also trims prompt tokens, so the
-average per-trial latency dropped (14.6 s vs 15.6 s), not rose. After
-this, the static glossary became dead code with worse measured behavior
-than the retrieval path, so it's gone.
 
 ## Layout
 

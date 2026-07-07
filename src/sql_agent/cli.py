@@ -30,10 +30,7 @@ def _ensure_db() -> tuple[SQLDatabase, Path]:
 
 def _build_retriever(db_path: Path) -> IndicatorRetriever:
     """Build the IndicatorRetriever. Embeds the indicator catalog via Ollama
-    at startup (yallmap doesn't proxy embeddings yet — see yallmap#16). The
-    static glossary fallback used to live here as an opt-out; it was removed
-    once the A/B showed retrieval is strictly better on the Q5
-    disambiguation case, so Ollama is now a hard prereq for the REPL."""
+    at startup (yallmap doesn't proxy embeddings yet — see yallmap#16). Ollama is now a hard prereq for the REPL."""
     log.info("building_retriever", extra={"backend": "ollama", "embed_endpoint": "/api/embed"})
     return IndicatorRetriever(db_path=db_path)
 
@@ -69,6 +66,13 @@ def main() -> int:
             with tracer.start_as_current_span("agent.ask") as span:
                 span.set_attribute("agent.question", question)
                 span.set_attribute("session.id", session_id)
+                # Langfuse's OTel ingestion doesn't auto-name traces from the
+                # root span; set langfuse.trace.name explicitly so the trace
+                # list shows the question instead of "unnamed trace". Same
+                # for session — langfuse.session.id is the attribute the
+                # Sessions view groups on.
+                span.set_attribute("langfuse.trace.name", question)
+                span.set_attribute("langfuse.session.id", session_id)
                 seen = 0
                 final: dict | None = None
                 for chunk in graph.stream({"question": question}, stream_mode="values"):

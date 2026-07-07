@@ -1,19 +1,11 @@
 """Indicator-catalog retrieval: maps a natural-language question to its top-k
 semantically nearest indicators from the `indicators` table.
 
-The motivation is Q5-shaped: a question mentioning "under-5 mortality" has two
-plausible indicators in the WDI catalog (SH.DYN.MORT under-5, SH.STA.MMRT
-maternal) and the model picks wrong some of the time when both are visible in
-the prompt. Retrieving top-k by embedding similarity narrows the prompt to
+Retrieving top-k by embedding narrows the prompt to
 indicators that semantically match the question, which both reduces noise and
 sharpens the right answer.
 
-This is the canonical production fix — at 28 indicators the prompt-stuffing
-approach happens to work, but the architecture only scales (and the
-demonstration is only meaningful) once we wire retrieval in.
-
-Embeddings go direct to Ollama's /api/embed (yallmap is Anthropic-shaped and
-doesn't proxy embeddings — a real gap, but separate from this module).
+Embeddings go direct to Ollama's /api/embed 
 Cosine similarity is computed in stdlib over a small corpus (~28 rows); no
 numpy/faiss is justified at this scale."""
 from __future__ import annotations

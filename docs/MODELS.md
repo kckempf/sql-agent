@@ -24,12 +24,12 @@ A model must hit *all four* of these to be considered supported:
 
 The benchmark (`scripts/benchmark_models.py`) is the empirical test of these.
 
-Weaker models can still hit the bar if the prompt is cleaner — the
-`--retrieval` flag (and the `SQL_AGENT_RETRIEVAL=1` REPL equivalent) swaps
-the full 28-indicator glossary for the top-k cosine-similar matches from
-`IndicatorRetriever`, which closes the biggest disambiguation gap (see
-the README's A/B section). Treat retrieval as part of the recommended
-config when grading a model.
+Top-k indicator retrieval via `IndicatorRetriever` runs on every question
+by default — the glossary's indicator section is populated from the top-k
+cosine-similar matches to the user's question, not from the full 28-code
+list. Retrieval is unconditional; the no-retriever configuration was
+removed once the A/B (see the README) showed it was strictly worse.
+Ollama with `nomic-embed-text` is a hard prereq for running the agent.
 
 ## Current default
 
@@ -45,8 +45,8 @@ stability/correctness grader described in the README.
 
 | Model | Success | Avg latency | Avg retries | Stable | Correct | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| **qwen3-coder:30b** (`--retrieval`) | **15/15** | **14.6 s** | **0.00** | **100%** | **100%** | Recommended config. Top-k indicator retrieval keeps `SH.DYN.MORT` / `SH.STA.MMRT` from competing in the prompt. |
-| qwen3-coder:30b (no retrieval) | 15/15 | 15.6 s | 0.00 | 93% | 87% | Q5 drops to 67/33 because under-5 vs. maternal mortality codes are both in the glossary; 2 of 3 trials pick wrong. Q1–Q4 still 100/100. |
+| **qwen3-coder:30b** | **15/15** | **14.6 s** | **0.00** | **100%** | **100%** | Current recommended config. Top-k indicator retrieval keeps `SH.DYN.MORT` / `SH.STA.MMRT` from competing in the prompt. |
+| qwen3-coder:30b (historical, pre-retrieval) | 15/15 | 15.6 s | 0.00 | 93% | 87% | Historical A/B baseline — no longer runnable from the codebase since the no-retriever path was removed. Retained as the measured evidence that motivated making retrieval unconditional. Q5 drops to 67/33 because under-5 vs. maternal mortality codes are both in the glossary; 2 of 3 trials pick wrong. Q1–Q4 still 100/100. |
 
 Earlier model entries (qwen3:14b, gpt-oss:20b) were graded under the
 pre-tool-call architecture and are not directly comparable to the current
@@ -59,7 +59,7 @@ changes to make sure the recommended set still passes.
 
 | Model | Size | Notes |
 | --- | --- | --- |
-| **`qwen3-coder:30b`** | ~18 GB | **Default.** 100/100 with `--retrieval`, 93/87 without; ~15 s per question; zero retries on successes. |
+| **`qwen3-coder:30b`** | ~18 GB | **Default.** 100/100 in the current recommended config; ~15 s per question; zero retries on successes. |
 | `qwen3:14b` | ~9 GB | Smaller fallback under the pre-tool-call architecture; not re-benchmarked yet. |
 
 ## Untested but worth trying
@@ -104,9 +104,6 @@ python scripts/benchmark_models.py --models ollama/qwen3-coder:30b,ollama/devstr
 
 # Subset of questions (1-5, see the QUESTIONS constant)
 python scripts/benchmark_models.py --questions 1,3,5
-
-# With top-k indicator retrieval (recommended config)
-python scripts/benchmark_models.py --retrieval
 
 # Custom output path
 python scripts/benchmark_models.py --output runs/2026-06-25-evening.json

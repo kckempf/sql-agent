@@ -25,7 +25,7 @@ from langchain_community.utilities import SQLDatabase
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import Runnable
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.graph import END, START, StateGraph
 
 from .observability import get_logger, tracer
@@ -50,7 +50,19 @@ RETRIEVAL_TOP_K = 8
 
 MAX_RETRIES = 2
 MAX_DISCOVERY_TOOL_CALLS = 6  # safety bound on the schema-discovery sub-loop
-MAX_QUERY_TOOL_CALLS = 4  # safety bound on the SQL tool-call sub-loop
+# The query-node loop has to fit: 1–2 probes (data-shape verification),
+# optionally one checker pass, and the commit.
+MAX_QUERY_TOOL_CALLS = 8
+# Cap on probes within a single _query invocation, separate from the loop
+# bound above. Capping probes at 5 and returning a "commit
+# now" message past the cap forces a commit on best understanding rather
+# than research-without-end.
+MAX_PROBES = 5
+# Probes are scratch for the model, not the final answer — cap rows tighter
+# than the commit cap (which inherits safe_sql.DEFAULT_MAX_ROWS = 1000). 50
+# is plenty for "does this country have data for this indicator? what years?"
+# verification, and keeps probe results from bloating the next-turn prompt.
+PROBE_MAX_ROWS = 50
 
 # Per-node temperature. The base llm (build_llm) is temperature=0 because the
 # dominant workload is structured output — tool-call JSON, SQL, the checker's
@@ -209,6 +221,15 @@ def _think(
     with tracer.start_as_current_span("agent.think") as span:
         span.set_attribute("agent.node", "think")
         span.set_attribute("agent.retries", state.get("retries", 0))
+        # Belt-and-braces: also set langfuse.trace.name here so the trace
+        # gets a name even if yallmap's spans reach Langfuse before agent.ask
+        # (the root span, which only closes at end of question). Langfuse
+        # commits trace-level metadata from the first-arriving span with the
+        # given trace_id — think closes ~1-2s in, well before agent.ask.
+        # session.id is already provided from the yallmap side (propagated via
+        # x-session-id header, which yallmap attaches to its span attributes),
+        # so we don't need to also set it here.
+        span.set_attribute("langfuse.trace.name", state["question"])
 
         # Populate retrieved_indicators once on the first pass through think.
         # Subsequent retries reuse it from state — no point re-embedding the
@@ -250,11 +271,53 @@ def _think(
         }
 
 
+def _make_probe_tool(db: SQLDatabase) -> StructuredTool:
+    """The pre-commit data-shape verification tool. Runs a read-only SELECT
+    via execute_safely (same allowlist + caps + cell sanitization as the
+    commit path) and returns the rows back as a ToolMessage that feeds the
+    model's next turn.
+
+    Tighter row cap (PROBE_MAX_ROWS) than the commit path: probes are for
+    "does this country have data for this indicator? what years?" — 50 rows
+    is plenty, and keeps the result from bloating the next-turn prompt.
+
+    The model can call this freely inside the query node's tool-call sub-loop
+    BEFORE committing sql_db_query. Probes don't terminate the loop; only
+    sql_db_query does. Closes the failure mode where the model
+    couldn't tell whether 0 rows meant name mismatch or indicator gap and
+    had no way to find out without burning the commit slot."""
+    def probe(query: str) -> str:
+        # Same safety layer as the commit path — read-only URI + sqlglot
+        # allowlist + row/timeout caps + cell sanitization. A probe can't
+        # accidentally write or run a runaway.
+        result = execute_safely(db, query, max_rows=PROBE_MAX_ROWS)
+        return str(result)
+
+    return StructuredTool.from_function(
+        func=probe,
+        name="sql_db_probe",
+        description=(
+            "Run a read-only SELECT to verify uncertain data conditions BEFORE "
+            "committing the final query. Returns rows as a tool message so you "
+            "can read them on your next turn. Probes do NOT go to the answer "
+            "node — they're scratch space for you. Use freely when unsure of: "
+            "country names ('SELECT name FROM countries WHERE name LIKE \\'%X%\\''), "
+            "indicator coverage ('SELECT COUNT(*) FROM observations o JOIN "
+            "indicators i ON i.id = o.indicator_id WHERE i.code = \\'...\\' AND "
+            "o.country_id = ...'), or year populations. After probing, commit "
+            "the analytical query via sql_db_query."
+        ),
+    )
+
+
 def _query_tools(
     llm: BaseChatModel, db: SQLDatabase, schema_notes: str
 ) -> dict[str, BaseTool]:
-    """The two tools bound inside _query.
+    """The three tools bound inside _query.
 
+    - sql_db_probe: read-only SELECT for pre-commit data verification.
+      Returns rows as a ToolMessage that the model reads on the next turn;
+      does NOT terminate the query loop. Use freely.
     - sql_db_query_checker: schema-aware LLM linter. Optional for the model
       to call; catches dialect issues (CORR, STDDEV), classic SQL mistakes
       (NOT IN with NULL), and column-name hallucinations against the schema.
@@ -270,6 +333,7 @@ def _query_tools(
         _strip_sample_rows(schema_notes) or "(schema not available)",
     )
     return {
+        "sql_db_probe": _make_probe_tool(db),
         "sql_db_query_checker": QuerySQLCheckerTool(
             db=db, llm=llm, template=checker_template
         ),
@@ -313,6 +377,10 @@ def _query_body(state: AgentState, llm: BaseChatModel, db: SQLDatabase, span: An
     ]
     scratchpad: list[str] = []
     sql: str | None = None
+    # Probes accumulate across iterations of the loop below. Past MAX_PROBES,
+    # further probe calls are refused with a "commit now" tool message so the
+    # model stops exploring and ships its best understanding.
+    probe_count = 0
 
     for _ in range(MAX_QUERY_TOOL_CALLS):
         response = llm_with_tools.invoke(msgs)
@@ -341,17 +409,37 @@ def _query_body(state: AgentState, llm: BaseChatModel, db: SQLDatabase, span: An
             scratchpad.append(f"[query] {sql}")
             break
 
-        # No commit yet — process the side calls (typically sql_db_query_checker)
-        # and feed results back so the model can refine on the next turn.
+        # No commit yet — process the side calls (sql_db_query_checker for
+        # linting, sql_db_probe for data-shape verification) and feed results
+        # back so the model can refine on the next turn.
         for tc in tool_calls:
             name = tc["name"]
             args = tc.get("args") or {}
+            if name == "sql_db_probe":
+                probe_count += 1
+                if probe_count > MAX_PROBES:
+                    # Past the cap — refuse and prompt the model to commit
+                    # on what it's learned. The refusal lands as a normal
+                    # ToolMessage so the model can read it on the next turn
+                    # and shift to sql_db_query.
+                    result = (
+                        f"probe budget exhausted ({MAX_PROBES} probes already "
+                        "used). Commit your best understanding via sql_db_query "
+                        "now — further probes will be refused."
+                    )
+                    scratchpad.append(f"[probe] budget exhausted at {probe_count}; refusing further probes")
+                    msgs.append(ToolMessage(content=result, tool_call_id=tc["id"]))
+                    continue
             tool = tools_by_name.get(name)
             try:
                 result = "unknown tool" if tool is None else str(tool.invoke(args))
             except Exception as exc:  # noqa: BLE001
                 result = f"tool error: {exc}"
-            scratchpad.append(f"[check] {name}({args}) → {result[:200]}")
+            # Probes and checker calls are both "scratch" — distinguish them
+            # in the scratchpad so post-hoc trace reading shows the
+            # exploration shape clearly.
+            label = "probe" if name == "sql_db_probe" else "check"
+            scratchpad.append(f"[{label}] {name}({args}) → {result[:200]}")
             msgs.append(ToolMessage(content=result, tool_call_id=tc["id"]))
 
     if not sql:
@@ -367,6 +455,38 @@ def _query_body(state: AgentState, llm: BaseChatModel, db: SQLDatabase, span: An
     try:
         result = execute_safely(db, sql)
         rows = str(result)
+        # A valid SQL that returns zero rows is the "I picked the wrong
+        # indicator/filter" failure mode — most often, the model chose an
+        # indicator the question's country doesn't report (e.g. literacy for
+        # the US, which WDI doesn't track for high-income countries). Treat
+        # it as a soft retry trigger so the think node gets to try a
+        # different indicator. Without this, the agent answers "no data"
+        # honestly but unhelpfully when a sibling indicator would have
+        # worked.
+        if not result.rows:
+            # Post-probe-tool, the canonical recovery for an empty commit is
+            # "use sql_db_probe to verify before re-committing." This message
+            # resolves what was a probe-vs-retry overlap: both were fixes for
+            # the same data-shape uncertainty. Point the model at the probe
+            # tool by name so the retry round uses it instead of guessing
+            msg = (
+                "query returned 0 rows. Before re-committing, use sql_db_probe "
+                "to investigate: count observations to verify the indicator has "
+                "data for this country, list populated years to find a usable "
+                "range, or look up the entity by iso3 / LIKE if the name might "
+                "be wrong. If probing shows the indicator has no coverage for "
+                "this country, pick a sibling indicator from the glossary "
+                "instead of retrying the same one."
+            )
+            span.set_attribute("agent.query.outcome", "empty")
+            span.set_attribute("agent.error", msg)
+            return {
+                "sql": sql,
+                "rows": rows,
+                "error": msg,
+                "retries": state.get("retries", 0) + 1,
+                "scratchpad": scratchpad + [f"[empty] {msg}"],
+            }
         span.set_attribute("agent.query.outcome", "ok")
         return {
             "sql": sql,

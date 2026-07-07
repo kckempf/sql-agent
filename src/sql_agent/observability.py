@@ -63,9 +63,15 @@ def init_telemetry() -> None:
     Reads three OTel-standard env vars:
       - OTEL_EXPORTER_OTLP_ENDPOINT — OTLP HTTP receiver URL. If unset, the
         function is a no-op and the module tracer stays in no-op mode.
-      - OTEL_EXPORTER_OTLP_HEADERS  — auth headers for the receiver
-        (Langfuse expects `Authorization=Basic <base64-pk:sk>`). Standard
-        URL-encoded comma-separated `key=value` format the exporter parses.
+        Recommended: point at yallmap's `/otel` path (e.g.
+        `http://localhost:3001/otel`) — yallmap forwards to Langfuse with
+        its own credentials injected, so this process doesn't hold Langfuse
+        keys.
+      - OTEL_EXPORTER_OTLP_HEADERS  — auth headers for the receiver, in
+        URL-encoded comma-separated `key=value` format. Only needed if
+        pointing OTEL_EXPORTER_OTLP_ENDPOINT directly at Langfuse rather
+        than through yallmap (Langfuse then expects
+        `Authorization=Basic <base64-pk:sk>`).
       - OTEL_SERVICE_NAME           — resource attribute. Defaults to
         `sql-agent` so the agent and yallmap show up as distinct services
         in the trace UI.

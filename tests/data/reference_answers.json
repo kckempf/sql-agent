@@ -27,6 +27,10 @@
         {
           "rows": [["Japan", 9.8041, 8.3971, -1.407]],
           "rationale": "Wide with country label column. Observed when the model JOINs countries even though the filter is c.name='Japan'."
+        },
+        {
+          "rows": [["Japan", -1.407]],
+          "rationale": "Country + delta only. The lean shape the model emits post-refactor when ANSWER_PROMPT's no-fabrication guard nudges it not to project endpoint values it wouldn't otherwise use. Observed from qwen3-coder:30b in the post-refactor benchmark."
         }
       ]
     },
